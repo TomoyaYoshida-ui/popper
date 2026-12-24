@@ -19,9 +19,11 @@ from __future__ import annotations
 from contextlib import nullcontext
 import hashlib
 import inspect
+import math
 import threading
 
 from ..core import ProtocolError, digest
+from .diagnostics import project_diagnostics_context
 from .fulltext_context import (CLAIM_FIELDS as FULLTEXT_CLAIM_FIELDS,
                                FULLTEXT_KINDS, FulltextClaim,
                                claimed_fulltext_ids, citable_fulltext_ids,
@@ -122,6 +124,45 @@ class ResearchRuntime:
                 result.append({'hypothesis_id': hid, 'observation_id': observation['observation_id']})
         return result
 
+    def _dev_split_active(self):
+        getter = getattr(self.adapter, 'dev_split_policy', None)
+        if callable(getter):
+            return getter() is not None
+        return False
+
+    def _fold_diag_metrics(self, folds_resp, scope, *, use_group_mean):
+        dev_diag = folds_resp['dev_diag']
+        field_name = 'group_mean' if use_group_mean else 'mean'
+        if scope == 'dev':
+            summary = dev_diag
+        elif scope.startswith('dev:slice:'):
+            sid = scope.removeprefix('dev:slice:')
+            summary = next(
+                (s for s in dev_diag.get('slices', []) if s.get('slice_id') == sid),
+                None,
+            )
+            if summary is None:
+                raise ProtocolError(f"dev_diag missing slice {sid!r}")
+        else:
+            raise ProtocolError(f"Unsupported scope for dev_diag projection: {scope!r}")
+        if field_name not in summary:
+            raise ProtocolError(f"dev_diag missing {field_name}")
+        val = summary[field_name]
+        if type(val) not in (int, float) or not math.isfinite(val):
+            raise ProtocolError("dev_diag value must be finite")
+        n_val = summary.get('n')
+        if type(n_val) is not int or n_val < 1:
+            raise ProtocolError("dev_diag n must be a positive integer")
+        return float(val), int(n_val)
+
+    def _diag_relative_improvement(self, cand_val, base_val):
+        if base_val is None or abs(base_val) <= 1e-12:
+            return None
+        direction = self.adapter.spec['metric']['direction']
+        if direction == 'min':
+            return float((base_val - cand_val) / base_val)
+        return float((cand_val - base_val) / abs(base_val))
+
     def context(self):
         project = self.adapter.describe()
         seen = {e['hypothesis_id'] for e in self.executions()}
@@ -131,6 +172,18 @@ class ResearchRuntime:
             candidates.append({**item, 'executed': item['hypothesis_id'] in seen,
                                'mechanism': h['mechanism'], 'applicability': h['applicability'],
                                'predictions': h['predictions']})
+        split_info = (
+            self.adapter._validate_dev_split()
+            if hasattr(self.adapter, '_validate_dev_split')
+            else (None, None)
+        )
+        dev_split_active = split_info[0] is not None
+        grouped_schemas = {'paired-unit-ci/v1', 'paired-unit-ci/v2', 'figs-grouped-ci/v1'}
+        use_group_mean = (
+            self.adapter.comparison_schema() in grouped_schemas
+            if hasattr(self.adapter, 'comparison_schema')
+            else False
+        )
         raw, structured = [], []
         for judgment in self.store.list('judgment'):
             hid = judgment['hypothesis_id']
@@ -139,20 +192,106 @@ class ResearchRuntime:
             if judgment['hypothesis_version'] != self.store.get('hypothesis', hid)['version']:
                 continue
             evidence = judgment['evidence'] or {}
-            raw.append({'hypothesis_id': hid, 'version': judgment['hypothesis_version'],
-                        'evidence_refs': judgment['observation_refs'], 'scope': judgment['scope'],
-                        **{k: evidence.get(k) for k in (
-                            'metric', 'unit', 'aggregation', 'mean_effect', 'ci95', 'quality', 'n_units',
-                            'baseline_mae', 'candidate_mae', 'baseline_mse', 'candidate_mse')}})
-            structured.append({k: judgment.get(k) for k in (
-                'hypothesis_id', 'hypothesis_version', 'old_judgment', 'new_judgment',
-                'scope', 'reason', 'next_action', 'observation_refs')})
+            if dev_split_active:
+                obs_refs = list(judgment.get('observation_refs') or [])
+                if not obs_refs:
+                    raise ProtocolError('Judgment is missing observation_refs for dev_diag projection')
+                control_id = self.controller.manifest.get('control_hypothesis_id')
+                obs_list = [self.store.get('observation', ref) for ref in obs_refs]
+                if any(obs is None for obs in obs_list):
+                    raise ProtocolError('Judgment references missing observation for dev_diag projection')
+                cand_obs = next(
+                    (obs for obs in obs_list if obs.get('hypothesis_id') != control_id),
+                    obs_list[-1],
+                )
+                base_obs = obs_list[0] if len(obs_list) >= 2 and obs_list[0] is not cand_obs else None
+                cand_folds = self.adapter.load_verified_dev_folds(cand_obs, split_info=split_info)
+                cand_val, diag_n = self._fold_diag_metrics(
+                    cand_folds, judgment['scope'], use_group_mean=use_group_mean
+                )
+                base_val = None
+                if base_obs is not None:
+                    base_folds = self.adapter.load_verified_dev_folds(base_obs, split_info=split_info)
+                    base_val, _ = self._fold_diag_metrics(
+                        base_folds, judgment['scope'], use_group_mean=use_group_mean
+                    )
+                raw.append({
+                    'hypothesis_id': hid,
+                    'version': judgment['hypothesis_version'],
+                    'evidence_refs': judgment['observation_refs'],
+                    'scope': judgment['scope'],
+                    'metric': evidence.get('metric'),
+                    'unit': evidence.get('unit'),
+                    'aggregation': evidence.get('aggregation'),
+                    'fold': 'dev_diag',
+                    'candidate_diag_value': cand_val,
+                    'baseline_diag_value': base_val,
+                    'diag_n': diag_n,
+                    'diag_relative_improvement': self._diag_relative_improvement(cand_val, base_val),
+                })
+                structured.append({
+                    'hypothesis_id': hid,
+                    'hypothesis_version': judgment.get('hypothesis_version'),
+                    'scope': judgment.get('scope'),
+                    'observation_refs': judgment.get('observation_refs'),
+                    'fold': 'dev_diag',
+                    'judgment_withheld': 'dev_select_isolation',
+                })
+            else:
+                raw.append({'hypothesis_id': hid, 'version': judgment['hypothesis_version'],
+                            'evidence_refs': judgment['observation_refs'], 'scope': judgment['scope'],
+                            **{k: evidence.get(k) for k in (
+                                'metric', 'unit', 'aggregation', 'mean_effect', 'ci95', 'quality', 'n_units',
+                                'baseline_mae', 'candidate_mae', 'baseline_mse', 'candidate_mse')}})
+                structured.append({k: judgment.get(k) for k in (
+                    'hypothesis_id', 'hypothesis_version', 'old_judgment', 'new_judgment',
+                    'scope', 'reason', 'next_action', 'observation_refs')})
         if not self.adapter.protocol:
+            control_id = self.controller.manifest.get('control_hypothesis_id')
             for e in self.executions():
                 o = self.store.get('observation', e['observation_id'])
-                raw.append({'hypothesis_id': o['hypothesis_id'], 'version': o['hypothesis_version'],
-                            'scope': o['scope'], 'evidence_refs': [o['observation_id']],
-                            'metric': o['unit'], 'value': o['value'], 'quality': 'descriptive_only'})
+                if dev_split_active:
+                    cand_folds = self.adapter.load_verified_dev_folds(o, split_info=split_info)
+                    cand_val, diag_n = self._fold_diag_metrics(
+                        cand_folds, o['scope'], use_group_mean=use_group_mean
+                    )
+                    base_obs = None
+                    if control_id:
+                        base_obs = next(
+                            (
+                                obs for obs in self.store.list('observation')
+                                if obs.get('hypothesis_id') == control_id and obs.get('scope') == o['scope']
+                            ),
+                            None,
+                        )
+                    base_val = None
+                    if base_obs is not None:
+                        base_run = self.store.get('run', base_obs['run_id'])
+                        if base_run is None or base_run.get('status') == 'succeeded':
+                            base_folds = self.adapter.load_verified_dev_folds(
+                                base_obs, split_info=split_info
+                            )
+                            base_val, _ = self._fold_diag_metrics(
+                                base_folds, o['scope'], use_group_mean=use_group_mean
+                            )
+                    raw.append({
+                        'hypothesis_id': o['hypothesis_id'],
+                        'version': o['hypothesis_version'],
+                        'scope': o['scope'],
+                        'evidence_refs': [o['observation_id']],
+                        'metric': o['unit'],
+                        'unit': o['unit'],
+                        'aggregation': None,
+                        'fold': 'dev_diag',
+                        'candidate_diag_value': cand_val,
+                        'baseline_diag_value': base_val,
+                        'diag_n': diag_n,
+                        'diag_relative_improvement': self._diag_relative_improvement(cand_val, base_val),
+                    })
+                else:
+                    raw.append({'hypothesis_id': o['hypothesis_id'], 'version': o['hypothesis_version'],
+                                'scope': o['scope'], 'evidence_refs': [o['observation_id']],
+                                'metric': o['unit'], 'value': o['value'], 'quality': 'descriptive_only'})
         roots = (self.controller.run_dir, self.controller.project)
         remaining = max(0, self.max_experiments - len(seen))
         # preview_context() builds a partial runtime without a session binding.
@@ -200,6 +339,7 @@ class ResearchRuntime:
                   'literature': load_literature_hits(*roots),
                   'scoop': load_scoop_hits(*roots),
                   'fulltext': load_fulltext_excerpts(*roots),
+                  'diagnostics': project_diagnostics_context(getattr(self.controller, 'run_dir', None)),
                   'memory': project_memory_context(self.controller.run_dir),
                   'resume': project_resume_context(
                       self.controller.run_dir,
@@ -460,7 +600,7 @@ class ResearchRuntime:
         judgments = None
         observation_id = body.get('observation_id')
         hid = action.get('candidate_id') or action.get('hypothesis_id')
-        if observation_id and hid:
+        if observation_id and hid and not self._dev_split_active():
             judgments = [
                 j for j in self.store.list('judgment')
                 if j.get('hypothesis_id') == hid]

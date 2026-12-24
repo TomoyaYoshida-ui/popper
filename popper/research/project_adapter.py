@@ -10,7 +10,9 @@ import math
 import re
 from pathlib import Path
 
-from ..core import ProtocolError, digest, file_hash, read_json
+from ..core import EVALUATORS, ProtocolError, dataset, digest, file_hash, read_json, resolve_evaluator
+from .diagnostics import assert_dev_path_safe, extract_dev_split_policy, partition_dev_rows
+from .evaluation_service import _validate_dev_folds_response, scoring_code_hash
 
 
 def _public(value):
@@ -48,6 +50,162 @@ class RegisteredProjectAdapter:
 
     def comparison_schema(self):
         return self.protocol.get('schema') if self.protocol else None
+
+    def dev_split_policy(self):
+        evaluator_id = (
+            resolve_evaluator(self.spec)
+            if isinstance(self.spec, dict) and ('metric' in self.spec or 'evaluator_id' in self.spec)
+            else None
+        )
+        policy = extract_dev_split_policy(self.spec, self.protocol, evaluator_id=evaluator_id)
+        if policy is not None:
+            planning_protocol = (self.spec.get('metadata') or {}).get('planning_protocol')
+            if planning_protocol != 'research-runtime/v1':
+                raise ProtocolError(
+                    "dev_split_policy is only permitted with planning_protocol == 'research-runtime/v1'"
+                )
+        return policy
+
+    def _validate_dev_split(self, state=None):
+        policy = self.dev_split_policy()
+        if policy is None:
+            return None, None
+        dev_rel = self.spec.get('dev')
+        if not isinstance(dev_rel, str) or not dev_rel.strip():
+            raise ProtocolError("dev_split_policy requires spec['dev']")
+        run_dir = getattr(self.controller, 'run_dir', None)
+        dev_path = assert_dev_path_safe(
+            self.project / dev_rel,
+            project=self.project,
+            spec=self.spec,
+            run_dir=run_dir,
+            split='dev',
+        )
+        if not dev_path.is_file():
+            raise ProtocolError(f"Development dataset is missing: {dev_rel}")
+        dev_sha256 = file_hash(dev_path)
+        if isinstance(state, dict) and isinstance(state.get('input_hashes'), dict):
+            if dev_rel in state['input_hashes'] and state['input_hashes'][dev_rel] != dev_sha256:
+                raise ProtocolError("Development dataset differs from preregistered input_hashes")
+        evaluator_id = resolve_evaluator(self.spec)
+        if isinstance(state, dict) and 'evaluator_id' in state and state['evaluator_id'] != evaluator_id:
+            raise ProtocolError("Evaluator identity differs from experiment state")
+        dev_rows = dataset(dev_path, evaluator_id)
+        groups = self.protocol.get('groups') if self.protocol else None
+        partition = partition_dev_rows(
+            dev_rows,
+            evaluator_id,
+            policy,
+            groups=groups,
+            analysis_slices=self.spec.get('analysis_slices'),
+            analysis_slice_splits=self.spec.get('analysis_slice_splits'),
+        )
+        return policy, {
+            'evaluator_id': evaluator_id,
+            'dev_path': dev_path,
+            'dataset_sha256': dev_sha256,
+            'groups': groups,
+            'partition': partition,
+        }
+
+    def load_verified_dev_folds(self, observation, *, state=None, split_info=None):
+        if split_info is None:
+            policy, info = self._validate_dev_split(state=state)
+        else:
+            policy, info = split_info
+        if policy is None or info is None:
+            raise ProtocolError("dev_split_policy is not active")
+        if not isinstance(observation, dict):
+            raise ProtocolError("Observation must be a dict")
+        artifact_id = observation.get('artifact_id')
+        if not isinstance(artifact_id, str) or not artifact_id.strip():
+            raise ProtocolError("Observation artifact_id is required when dev_split_policy is active")
+        run_dir = getattr(self.controller, 'run_dir', None)
+        artifact_path = assert_dev_path_safe(
+            artifact_id,
+            project=self.project,
+            spec=self.spec,
+            run_dir=run_dir,
+            split='dev',
+        )
+        if not artifact_path.is_file():
+            raise ProtocolError("Evaluation artifact is missing")
+        if observation.get('artifact_sha256') is not None and file_hash(artifact_path) != observation['artifact_sha256']:
+            raise ProtocolError("Evaluation artifact hash mismatch")
+        obs_resp = read_json(artifact_path)
+        eval_dir = artifact_path.parent
+        req_path = assert_dev_path_safe(
+            eval_dir / 'dev_folds.request.json',
+            project=self.project,
+            spec=self.spec,
+            run_dir=run_dir,
+            split='dev',
+        )
+        resp_path = assert_dev_path_safe(
+            eval_dir / 'dev_folds.json',
+            project=self.project,
+            spec=self.spec,
+            run_dir=run_dir,
+            split='dev',
+        )
+        if not req_path.is_file() or not resp_path.is_file():
+            raise ProtocolError("Missing dev_folds.request.json or dev_folds.json for active dev_split_policy")
+        folds_req = read_json(req_path)
+        folds_resp = read_json(resp_path)
+        _validate_dev_folds_response(folds_resp, folds_req)
+        obs_req_raw = eval_dir / 'request.json'
+        if (isinstance(obs_resp, dict)
+                and isinstance(obs_resp.get('request_sha256'), str)
+                and (obs_req_raw.is_file() or obs_req_raw.is_symlink())):
+            obs_req_path = assert_dev_path_safe(
+                obs_req_raw,
+                project=self.project,
+                spec=self.spec,
+                run_dir=run_dir,
+                split='dev',
+            )
+            if not obs_req_path.is_file():
+                raise ProtocolError("Evaluation request is missing")
+            obs_req = read_json(obs_req_path)
+            if digest(obs_req) != obs_resp['request_sha256']:
+                raise ProtocolError("Evaluation request hash mismatch against observation artifact")
+            if folds_req.get('predictions') != obs_req.get('predictions'):
+                raise ProtocolError("dev_folds predictions differ from bound evaluation request")
+        evaluator_id = info['evaluator_id']
+        if (folds_req.get('evaluator_id') != evaluator_id
+                or folds_req.get('evaluator_hash') != digest(EVALUATORS[evaluator_id])):
+            raise ProtocolError("dev_folds evaluator identity mismatch")
+        req_dataset = assert_dev_path_safe(
+            folds_req.get('dataset'),
+            project=self.project,
+            spec=self.spec,
+            run_dir=run_dir,
+            split='dev',
+        )
+        if req_dataset != info['dev_path'] or folds_req.get('dataset_sha256') != info['dataset_sha256']:
+            raise ProtocolError("dev_folds dataset mismatch")
+        if folds_req.get('scoring_code_sha256') != scoring_code_hash():
+            raise ProtocolError("dev_folds scoring_code_sha256 mismatch")
+        if folds_req.get('split_policy') != policy:
+            raise ProtocolError("dev_folds split_policy mismatch")
+        groups = info['groups']
+        if groups is not None:
+            if folds_req.get('groups') != groups or folds_req.get('groups_sha256') != digest(groups):
+                raise ProtocolError("dev_folds groups alignment mismatch")
+        elif 'groups' in folds_req or 'groups_sha256' in folds_req:
+            raise ProtocolError("dev_folds contains unexpected groups mapping")
+        slice_splits = self.spec.get('analysis_slice_splits', ['dev', 'test'])
+        expected_slices = self.spec.get('analysis_slices', []) if 'dev' in slice_splits else []
+        if expected_slices:
+            if folds_req.get('analysis_slices') != expected_slices:
+                raise ProtocolError("dev_folds analysis_slices mismatch")
+        elif 'analysis_slices' in folds_req:
+            raise ProtocolError("dev_folds contains unexpected analysis_slices")
+        partition = info['partition']
+        if (folds_req.get('dev_diag_ids') != partition['dev_diag_ids']
+                or folds_req.get('dev_select_ids') != partition['dev_select_ids']):
+            raise ProtocolError("dev_folds partition IDs differ from deterministic dev_split_policy partition")
+        return folds_resp
 
     def _scope_declarations(self):
         spec, protocol = self.spec, self.protocol or {}
@@ -122,7 +280,7 @@ class RegisteredProjectAdapter:
 
     def preflight(self):
         """Validate binding and declared semantics before any model request."""
-        self.controller._verify_inputs()
+        state = self.controller._verify_inputs()
         schema = self.comparison_schema()
         if schema is not None:
             from .comparison_registry import supported_schemas
@@ -142,6 +300,7 @@ class RegisteredProjectAdapter:
             from .comparison_registry import supported_metrics
             if metric not in supported_metrics(schema):
                 raise ProtocolError('Registered comparison does not support this project metric')
+        self._validate_dev_split(state=state)
         seeds = self.spec.get('seeds', [])
         if self.protocol and 'model_seed' in self.protocol and seeds != [self.protocol['model_seed']]:
             raise ProtocolError('Comparison training seed differs from registered project seed')
@@ -305,6 +464,10 @@ class RegisteredProjectAdapter:
     def select_finalist(self, executions=None):
         """Select using replay-verified primary evidence, never model annotations."""
         self.preflight()
+        split_info = self._validate_dev_split()
+        split_policy = split_info[0]
+        grouped_schemas = {'paired-unit-ci/v1', 'paired-unit-ci/v2', 'figs-grouped-ci/v1'}
+        use_group_mean = self.comparison_schema() in grouped_schemas
         scope = self.primary_scope_id(); candidates = []
         metric_key = self._selection_metric()
         annotations = {e.get('observation_id'): e for e in (executions or [])}
@@ -332,12 +495,33 @@ class RegisteredProjectAdapter:
                     and j.get('comparison_artifact') and j.get('evidence')]
                 if not judgments:
                     continue
-                values = [j['evidence'].get(metric_key) for j in judgments]
-                if any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
-                    raise ProtocolError('Independent primary selection metric is not finite')
-                if len(set(values)) != 1:
-                    raise ProtocolError('Independent primary evidence has contradictory selection metrics')
-                value = values[0]; judgment_ids = [j['judgment_id'] for j in judgments]
+                if split_policy is None:
+                    values = [j['evidence'].get(metric_key) for j in judgments]
+                    if any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
+                        raise ProtocolError('Independent primary selection metric is not finite')
+                    if len(set(values)) != 1:
+                        raise ProtocolError('Independent primary evidence has contradictory selection metrics')
+                    value = values[0]
+                judgment_ids = [j['judgment_id'] for j in judgments]
+            if split_policy is not None:
+                folds_resp = self.load_verified_dev_folds(observation, split_info=split_info)
+                dev_select = folds_resp['dev_select']
+                field_name = 'group_mean' if use_group_mean else 'mean'
+                if scope == 'dev':
+                    if field_name not in dev_select:
+                        raise ProtocolError(f"dev_select missing required {field_name}")
+                    value = dev_select[field_name]
+                elif scope.startswith('dev:slice:'):
+                    sid = scope.removeprefix('dev:slice:')
+                    slice_item = next(
+                        (s for s in dev_select.get('slices', []) if s.get('slice_id') == sid),
+                        None,
+                    )
+                    if slice_item is None or field_name not in slice_item:
+                        raise ProtocolError(f"dev_select missing slice {sid} {field_name}")
+                    value = slice_item[field_name]
+                else:
+                    raise ProtocolError(f"Unsupported scope for dev_select: {scope!r}")
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ProtocolError('Independent primary selection metric is not finite')
             candidates.append({**execution, 'dev_value': value, 'scope': scope,
@@ -359,5 +543,8 @@ class RegisteredProjectAdapter:
             'candidate_evidence': [{'hypothesis_id': candidate['hypothesis_id'],
                 'hypothesis_version': candidate['hypothesis_version'], 'observation_id': candidate['observation_id'],
                 'value': candidate['dev_value']} for candidate in candidates]}
+        if split_policy is not None:
+            receipt['selection_split'] = 'dev_select'
+            receipt['dev_select_value'] = best['dev_value']
         receipt['receipt_sha256'] = digest(receipt)
         return {**best, 'selection_receipt': receipt}

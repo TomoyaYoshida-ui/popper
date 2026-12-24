@@ -2,8 +2,9 @@
 
 This is not a paper generator. It only refuses to treat unmarked or
 unverifiable numeric conclusions as a completed manuscript when materializing.
-Cited observation / LIT- / SCOOP- / FT- ids must already exist in the study
-context passed by the caller.
+Cited observation / LIT- / SCOOP- / FT- / DIAG- ids must already exist in the
+study context passed by the caller, and DIAG-* attribution cannot substitute
+for observation_id (OBS-*) on numeric scientific claims.
 """
 from __future__ import annotations
 
@@ -11,15 +12,17 @@ import re
 from pathlib import Path
 
 from ..core import ProtocolError
-from ..evidence import (CLAIM_PATTERN, EV_PATTERN, REF_PATTERN,
-                        parse_manuscript, _claim_regions, _inside_any_channel)
+from ..evidence import CLAIM_PATTERN, EV_PATTERN, REF_PATTERN, parse_manuscript
 
 GATE_FAILED = "gate_failed"
 PASSED = "passed"
 
 # Context ids that must resolve against the current study projection.
-_CONTEXT_PREFIXES = ("LIT-", "SCOOP-", "FT-", "OBS-")
-_CONTEXT_ID = re.compile(r"\b(?:LIT|SCOOP|FT|OBS)-[A-Za-z0-9_-]{1,80}\b")
+_CONTEXT_PREFIXES = ("LIT-", "SCOOP-", "FT-", "OBS-", "DIAG-")
+_CONTEXT_ID = re.compile(
+    r"(?<![A-Za-z0-9_-])(?:LIT|SCOOP|FT|OBS|DIAG)-[A-Za-z0-9_-]{1,80}(?![A-Za-z0-9_-])"
+)
+_SEGMENT_SPLIT = re.compile(r"(?:\r?\n|[。！？!?；;]|\.(?=\s|$))+")
 
 # Scientific/numeric conclusions (aligned with chat gate intent; not every year).
 _NUMERIC_CLAIM = re.compile(
@@ -80,11 +83,8 @@ def _has_scientific_numeric_claim(text):
     if _NUMERIC_CLAIM.search(text):
         return True
     parsed = parse_manuscript(text)
-    regions = _claim_regions(text)
     for bare in parsed["bare_numbers"]:
-        if _inside_any_channel(text, bare["pos"], regions):
-            continue
-        # Ignore lone 4-digit years outside claim channels.
+        # Ignore lone 4-digit years.
         token = bare["text"]
         if re.fullmatch(r"19\d{2}|20\d{2}", token):
             continue
@@ -93,7 +93,7 @@ def _has_scientific_numeric_claim(text):
 
 
 def cited_context_ids(text):
-    """Observation / literature / scoop / fulltext ids referenced in the manuscript."""
+    """Observation / literature / scoop / fulltext / diagnostic ids referenced in the manuscript."""
     found = []
     seen = set()
 
@@ -140,6 +140,29 @@ def validate_manuscript_writing(text, *, known_ids=()):
         if token not in known:
             problems.append({"type": "无效 id", "text": token})
 
+    diag_cited = any(token.startswith("DIAG-") for token in cited)
+    obs_cited = any(token.startswith("OBS-") for token in cited)
+    diag_replaces_obs = bool(scientific and diag_cited and not obs_cited)
+    if not diag_replaces_obs and text:
+        for segment in _SEGMENT_SPLIT.split(text):
+            seg = segment.strip()
+            if not seg:
+                continue
+            seg_cited = cited_context_ids(seg)
+            if not seg_cited:
+                continue
+            seg_diag = any(token.startswith("DIAG-") for token in seg_cited)
+            seg_obs = any(token.startswith("OBS-") for token in seg_cited)
+            if seg_diag and not seg_obs and _has_scientific_numeric_claim(seg):
+                diag_replaces_obs = True
+                break
+
+    if diag_replaces_obs:
+        problems.append({
+            "type": "诊断不可替代观察",
+            "text": "DIAG-* 仅用于误差归因与动机说明，不能替代 observation_id (OBS-*) 支撑正向数值科学主张",
+        })
+
     passed = not problems
     return {
         "passed": passed,
@@ -168,6 +191,7 @@ def enforce_manuscript_writing(manuscript_json, *, known_ids=()):
 
 def load_known_manuscript_ids(*roots, run_dirs=()):
     """Collect citable ids from study / campaign roots for the writing gate."""
+    from .diagnostics import diagnostic_ids
     from .literature_context import workspace_evidence_ids
 
     directories = [Path(item) for item in run_dirs if item is not None]
@@ -175,4 +199,5 @@ def load_known_manuscript_ids(*roots, run_dirs=()):
     if not directories and not search:
         return ()
     observations, citable = workspace_evidence_ids(directories or search, search or directories)
-    return tuple(dict.fromkeys([*observations, *citable]))
+    diagnostics = diagnostic_ids(directories or search)
+    return tuple(dict.fromkeys([*observations, *citable, *diagnostics]))

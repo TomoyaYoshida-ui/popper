@@ -20,6 +20,9 @@ from .contracts import (Decision, DesignStatus, ExperimentDesign, Hypothesis,
                         HypothesisStatus, Observation, RunStatus, Study,
                         StudyStatus)
 from .evaluation_service import IndependentEvaluator, scoring_code_hash
+from .diagnostics import (extract_dev_split_policy,
+                          generate_and_store_diagnostics, partition_dev_rows,
+                          record_failure_diagnostic)
 from .models import EvidenceDrivenPolicy
 from .revisions import CodeEdit, RevisionStore, source_control_provenance
 from .store import ResearchStore
@@ -100,6 +103,28 @@ class ResearchController:
                 state["input_hashes"][spec["test"]])
         pack = evaluator_pack(state["evaluator_id"])
         dev_rows = dataset(project / spec["dev"], state["evaluator_id"])
+        init_protocol = (
+            read_json(project / "judgment-protocol.json")
+            if "judgment-protocol.json" in spec.get("provenance_files", [])
+            else None
+        )
+        split_policy = extract_dev_split_policy(
+            spec, init_protocol, evaluator_id=state["evaluator_id"]
+        )
+        if split_policy is not None:
+            planning_protocol = (spec.get("metadata") or {}).get("planning_protocol")
+            if planning_protocol != "research-runtime/v1":
+                raise ProtocolError(
+                    "dev_split_policy is only permitted with planning_protocol == 'research-runtime/v1'"
+                )
+            partition_dev_rows(
+                dev_rows,
+                state["evaluator_id"],
+                split_policy,
+                groups=(init_protocol.get("groups") if init_protocol else None),
+                analysis_slices=spec.get("analysis_slices"),
+                analysis_slice_splits=spec.get("analysis_slice_splits"),
+            )
         registered_repeat_values = repeat_values(pack, dev_rows, spec)
         repeat_unit = pack.repeat_unit()
         external_confirmation = None
@@ -290,6 +315,7 @@ class ResearchController:
                    "evaluator_hash": state["evaluator_hash"]}
         if current != self.manifest["input_identity"]:
             raise ProtocolError("底层实验身份与 research manifest 不一致")
+        self._dev_split_config(state)
         for job in self.worker.list_jobs():
             if job["status"] in TERMINAL_JOB_STATUSES:
                 self.worker.collect(job["job_id"])
@@ -313,6 +339,211 @@ class ResearchController:
             elif result_decision is not None:
                 raise ProtocolError("已记录的独立确认回执缺失")
         return state
+
+    def _registered_protocol_for_state(self, state):
+        spec = state["spec"]
+        if "judgment-protocol.json" in spec.get("provenance_files", []):
+            proto_path = self.project / "judgment-protocol.json"
+            if proto_path.is_file():
+                return read_json(proto_path)
+        return None
+
+    def _dev_split_config(self, state):
+        spec = state["spec"]
+        protocol = self._registered_protocol_for_state(state)
+        split_policy = extract_dev_split_policy(
+            spec, protocol, evaluator_id=state["evaluator_id"]
+        )
+        if split_policy is not None:
+            planning_protocol = (spec.get("metadata") or {}).get("planning_protocol")
+            if planning_protocol != "research-runtime/v1":
+                raise ProtocolError(
+                    "dev_split_policy is only permitted with planning_protocol == 'research-runtime/v1'"
+                )
+        return split_policy, protocol
+
+    def _baseline_diag_inputs(self):
+        control_id = self.manifest["control_hypothesis_id"]
+        control_design_id = self._current_design_id(control_id)
+        baseline_obs = self._observation_for_design(control_design_id, "dev")
+        if baseline_obs is None:
+            return None, None
+        artifact_id = baseline_obs.get("artifact_id")
+        if not isinstance(artifact_id, str) or not artifact_id.strip():
+            return None, None
+        req_path = Path(artifact_id).parent / "request.json"
+        if not req_path.is_file():
+            return None, None
+        req = read_json(req_path)
+        preds = req.get("predictions")
+        if not isinstance(preds, list) or not preds:
+            return None, None
+        return baseline_obs["run_id"], preds
+
+    def _predictions_from_evaluation(self, state, evaluated, core_result=None):
+        artifact_id = evaluated.get("artifact_id") if isinstance(evaluated, dict) else None
+        eval_request = None
+        eval_dir = None
+        if isinstance(artifact_id, str) and artifact_id.strip():
+            eval_dir = Path(artifact_id).parent
+            req_path = eval_dir / "request.json"
+            if req_path.is_file():
+                eval_request = read_json(req_path)
+                preds = eval_request.get("predictions")
+                if isinstance(preds, list) and preds:
+                    return eval_dir.name, preds, eval_request
+        if core_result is not None:
+            core_run_dir = self.project / ".popper" / "runs" / core_result["run_id"]
+            invocation = evaluator_pack(state["evaluator_id"]).invocation()
+            preds = []
+            for point in core_result.get("per_seed", []):
+                p = core_run_dir / invocation.prediction_name(point["seed"])
+                if p.is_file():
+                    preds.append({"seed": point["seed"], "path": str(p), "sha256": file_hash(p)})
+            eval_run_id = eval_dir.name if eval_dir is not None else core_result["run_id"]
+            return eval_run_id, preds, eval_request
+        return None, [], eval_request
+
+    def _finalize_dev_folds_and_diagnostics(
+        self,
+        *,
+        state,
+        run_id,
+        design_id,
+        hypothesis_id,
+        evaluated,
+        predictions,
+        eval_run_id,
+        eval_request=None,
+    ):
+        split_policy, protocol = self._dev_split_config(state)
+        groups = protocol.get("groups") if protocol else None
+        allowed_row_ids = None
+        source_split = "dev"
+        if split_policy is not None:
+            folds = self.evaluator.score_dev_folds(
+                state,
+                eval_run_id,
+                predictions,
+                split_policy,
+                split="dev",
+                groups=groups,
+            )
+            allowed_row_ids = folds["dev_diag_ids"]
+            source_split = "dev_diag"
+        if hypothesis_id == self.manifest["control_hypothesis_id"]:
+            return
+        pack = evaluator_pack(state["evaluator_id"])
+        from ..domains.protocol import ALIGNED_PREDICTION
+        has_aligned_preds = bool(predictions) and all(
+            isinstance(item, dict)
+            and isinstance(item.get("path"), str)
+            and Path(item["path"]).is_file()
+            for item in predictions
+        )
+        if (
+            split_policy is None
+            and getattr(pack, "task_shape", None) == ALIGNED_PREDICTION
+            and not has_aligned_preds
+        ):
+            return
+        hypothesis = self.store.get("hypothesis", hypothesis_id)
+        hyp_version = hypothesis["version"] if hypothesis else 1
+        baseline_run_id, baseline_predictions = self._baseline_diag_inputs()
+        generate_and_store_diagnostics(
+            run_dir=self.run_dir,
+            project=self.project,
+            spec=state["spec"],
+            study_id=self.manifest["study_id"],
+            run_id=run_id,
+            design_id=design_id,
+            hypothesis_id=hypothesis_id,
+            hypothesis_version=hyp_version,
+            input_hashes=state["input_hashes"],
+            evaluator_id=state["evaluator_id"],
+            predictions=predictions,
+            evaluation_request=eval_request,
+            request_sha256=(
+                evaluated.get("request_sha256") if isinstance(evaluated, dict) else None
+            ),
+            baseline_run_id=baseline_run_id,
+            baseline_predictions=baseline_predictions,
+            protocol=protocol,
+            allowed_row_ids=allowed_row_ids,
+            source_split=source_split,
+            split="dev",
+        )
+
+    def _record_dev_failure_diagnostic(
+        self, *, run_id, design_id, hypothesis_id, error, stage, state=None
+    ):
+        if hypothesis_id == self.manifest["control_hypothesis_id"]:
+            return
+        source_split = "dev"
+        dataset_sha256 = ""
+        if isinstance(state, dict):
+            spec = state.get("spec") or {}
+            dev_rel = spec.get("dev")
+            if isinstance(dev_rel, str):
+                dataset_sha256 = (state.get("input_hashes") or {}).get(dev_rel, "")
+            try:
+                split_policy, _ = self._dev_split_config(state)
+                if split_policy is not None:
+                    source_split = "dev_diag"
+            except Exception:
+                pass
+        else:
+            try:
+                spec = read_json(self.project / "experiment.json")
+                dev_rel = spec.get("dev")
+                if isinstance(dev_rel, str):
+                    dataset_sha256 = (
+                        self.manifest.get("input_identity", {})
+                        .get("input_hashes", {})
+                        .get(dev_rel, "")
+                    )
+                protocol = (
+                    read_json(self.project / "judgment-protocol.json")
+                    if "judgment-protocol.json" in spec.get("provenance_files", [])
+                    and (self.project / "judgment-protocol.json").is_file()
+                    else None
+                )
+                if (
+                    extract_dev_split_policy(
+                        spec, protocol, evaluator_id=self.manifest.get("scorer_id")
+                    )
+                    is not None
+                ):
+                    source_split = "dev_diag"
+            except Exception:
+                pass
+        hypothesis = self.store.get("hypothesis", hypothesis_id)
+        hyp_version = hypothesis["version"] if hypothesis else 1
+        error_type = (
+            str(getattr(error, "error_type", None) or type(error).__name__)
+            if isinstance(error, RevisionExecutionError)
+            else type(error).__name__
+        )
+        try:
+            record_failure_diagnostic(
+                run_dir=self.run_dir,
+                study_id=self.manifest["study_id"],
+                run_id=run_id,
+                design_id=design_id,
+                hypothesis_id=hypothesis_id,
+                hypothesis_version=hyp_version,
+                evaluator_id=self.manifest["scorer_id"],
+                metric=self.manifest["metric"],
+                error_type=error_type,
+                stage=stage,
+                reason=str(error),
+                non_finite_count=0,
+                source_split=source_split,
+                split="dev",
+                dataset_sha256=dataset_sha256,
+            )
+        except Exception:
+            pass
 
     def _external_bundle_dir(self):
         return self.run_dir / "external-confirmation" / "bundle"
@@ -752,18 +983,39 @@ class ResearchController:
                 (self.run_dir / "receipts").mkdir(parents=True, exist_ok=True)
                 write_json(self.run_dir / "receipts" / f"{run_id}.json",
                            {"core_result": result, "evaluation": evaluated})
+                eval_run_id, eval_predictions, eval_request = self._predictions_from_evaluation(
+                    state, evaluated, core_result=result
+                )
+                self._finalize_dev_folds_and_diagnostics(
+                    state=state,
+                    run_id=run_id,
+                    design_id=design_id,
+                    hypothesis_id=hypothesis_id,
+                    evaluated=evaluated,
+                    predictions=eval_predictions,
+                    eval_run_id=eval_run_id or result["run_id"],
+                    eval_request=eval_request,
+                )
                 if self.store.get("run", run_id)["status"] == RunStatus.RUNNING.value:
                     self.store.runs.set_status(run_id, RunStatus.SUCCEEDED)
                 observation = self._record_development_observations(run_id, evaluated)
                 if reservation["status"] == "reserved":
                     ledger.settle(reservation["reservation_id"], 1.0)
                 return observation
-            except Exception:
+            except Exception as error:
                 current = self.store.get("run", run_id)
                 if current and current["status"] == RunStatus.RUNNING.value:
                     self.store.runs.set_status(run_id, RunStatus.IMPLEMENTATION_FAILED)
                 if reservation["status"] == "reserved":
                     ledger.settle(reservation["reservation_id"], 1.0)
+                self._record_dev_failure_diagnostic(
+                    run_id=run_id,
+                    design_id=design_id,
+                    hypothesis_id=hypothesis_id,
+                    error=error,
+                    stage="development",
+                    state=locals().get("state"),
+                )
                 raise
         finally:
             ledger.close()
@@ -1213,6 +1465,35 @@ class ResearchController:
                 smoke_evaluated = self.evaluator.score_artifacts(
                     smoke_state, "dev", run_id + "-smoke", predictions[:smoke_count])
             evaluated = self.evaluator.score_artifacts(state, "dev", run_id, predictions)
+            eval_run_id = (
+                Path(evaluated["artifact_id"]).parent.name
+                if isinstance(evaluated, dict)
+                and isinstance(evaluated.get("artifact_id"), str)
+                and evaluated["artifact_id"].strip()
+                else run_id
+            )
+            eval_req_path = (
+                Path(evaluated["artifact_id"]).parent / "request.json"
+                if isinstance(evaluated, dict)
+                and isinstance(evaluated.get("artifact_id"), str)
+                and evaluated["artifact_id"].strip()
+                else None
+            )
+            eval_request = (
+                read_json(eval_req_path)
+                if eval_req_path is not None and eval_req_path.is_file()
+                else None
+            )
+            self._finalize_dev_folds_and_diagnostics(
+                state=state,
+                run_id=run_id,
+                design_id=design_id,
+                hypothesis_id=hypothesis_id,
+                evaluated=evaluated,
+                predictions=predictions,
+                eval_run_id=eval_run_id,
+                eval_request=eval_request,
+            )
             # 搜索的第一次成功才写入核心实验库，供 freeze 看到这个候选配置。
             # 后续节点不再注册，避免同一配置耗尽预注册次数或改写已完成结果。
             if search_node:
@@ -1256,6 +1537,14 @@ class ResearchController:
             latest = design_reservation or ledger.reserve(self.manifest["family_id"], run_id, 1.0)
             if latest["status"] == "reserved":
                 ledger.settle(latest["reservation_id"], 1.0)
+            self._record_dev_failure_diagnostic(
+                run_id=run_id,
+                design_id=design_id,
+                hypothesis_id=hypothesis_id,
+                error=error,
+                stage="worker_execution" if isinstance(error, RevisionExecutionError) else "development",
+                state=locals().get("state"),
+            )
             raise
         finally:
             ledger.close()
