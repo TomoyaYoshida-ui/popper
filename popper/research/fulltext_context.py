@@ -345,7 +345,7 @@ def claimed_fulltext_ids(raw):
         return None
     present = [key for key in CLAIM_FIELDS if key in raw]
     kind = raw.get('kind')
-    if kind not in FULLTEXT_KINDS and not present:
+    if (not isinstance(kind, str) or kind not in FULLTEXT_KINDS) and not present:
         return None
     found = []
     for key in present:
@@ -356,7 +356,7 @@ def claimed_fulltext_ids(raw):
 def fulltext_claim_from(raw, fulltext_ids):
     kind = raw.get('kind') if isinstance(raw, dict) else None
     rationale = raw.get('rationale') if isinstance(raw, dict) else None
-    if kind not in FULLTEXT_KINDS or not isinstance(rationale, str) or not rationale.strip():
+    if not isinstance(kind, str) or kind not in FULLTEXT_KINDS or not isinstance(rationale, str) or not rationale.strip():
         raise fulltext_error('全文动作缺少合法说明', 'action.rationale', 'required')
     refs = raw.get('evidence_refs', [])
     if refs is None:

@@ -241,12 +241,12 @@ def claimed_scoop_ids(raw):
         return None
     present_scoop = [key for key in SCOOP_CLAIM_FIELDS if key in raw]
     kind = raw.get('kind')
-    if kind not in SCOOP_KINDS and not present_scoop:
+    if (not isinstance(kind, str) or kind not in SCOOP_KINDS) and not present_scoop:
         return None
     found = []
     for key in present_scoop:
         found.extend(_ids_from(raw.get(key), field=f'action.{key}'))
-    if kind in SCOOP_KINDS:
+    if isinstance(kind, str) and kind in SCOOP_KINDS:
         for key in CLAIM_FIELDS:
             if key in raw:
                 found.extend(_ids_from(raw.get(key), field=f'action.{key}'))
@@ -256,7 +256,7 @@ def claimed_scoop_ids(raw):
 def scoop_claim_from(raw, citation_ids):
     kind = raw.get('kind') if isinstance(raw, dict) else None
     rationale = raw.get('rationale') if isinstance(raw, dict) else None
-    if kind not in SCOOP_KINDS or not isinstance(rationale, str) or not rationale.strip():
+    if not isinstance(kind, str) or kind not in SCOOP_KINDS or not isinstance(rationale, str) or not rationale.strip():
         raise scoop_error('查新动作缺少合法说明', 'action.rationale', 'required')
     refs = raw.get('evidence_refs', [])
     if refs is None:

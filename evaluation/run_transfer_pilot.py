@@ -144,7 +144,7 @@ def _report_decisions(runtime):
     return decisions
 
 
-def run_cell(out,p,cell,*,offline=False):
+def run_cell(out,p,cell,*,offline=False,use_tool_planner=False):
     root=Path(out)/'cells'/cell['id']; result_path=root/'result.json'
     root.mkdir(parents=True,exist_ok=True); project=root/'project'; run=root/'research'
     task=next(t for t in p['tasks'] if t['task']==cell['task'])
@@ -177,7 +177,11 @@ def run_cell(out,p,cell,*,offline=False):
         if cell['strategy']!='fixed_queue' and not offline:
             budget=ModelRequestBudget(Path(out)/'model-calls.sqlite',global_tokens=5000000,global_calls=180,
                 scope=cell['id'],scope_tokens=250000,scope_calls=9,unknown_usage_policy='reserve')
-            call=make_json_client(BASE,MODEL,root/'diagnostics',request_budget=budget)
+            if use_tool_planner:
+                from popper.transport.pydantic_planner import PydanticPlannerClient
+                call=PydanticPlannerClient(BASE,MODEL,diagnostics_dir=root/'diagnostics',request_budget=budget)
+            else:
+                call=make_json_client(BASE,MODEL,root/'diagnostics',request_budget=budget)
         def progress(event):
             print(canonical({'cell_id':cell['id'],**event}),flush=True)
         candidate_order=[c.manifest['candidate_hypothesis_ids'][i] for i in cell['candidate_order']]

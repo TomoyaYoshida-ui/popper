@@ -7,10 +7,11 @@ action check. It does not execute experiments or score evidence.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import threading
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict
@@ -33,8 +34,68 @@ class ProposalEnvelope(BaseModel):
     """Loose tool payload. Action rules are applied after the provider text is stored."""
 
     model_config = ConfigDict(extra='allow')
-    action: dict[str, Any]
+    action: Any = None
     assessment: Any = None
+
+
+def _inline_defs(schema: dict[str, Any]) -> dict[str, Any]:
+    """Resolve local #$defs references so outer TypeAdapter schema generation never hits missing $defs."""
+    defs = schema.get('$defs') or {}
+
+    def resolve(node: Any) -> Any:
+        if isinstance(node, dict):
+            ref = node.get('$ref')
+            if isinstance(ref, str) and ref.startswith('#/$defs/'):
+                name = ref[len('#/$defs/'):]
+                if name in defs:
+                    base = resolve(copy.deepcopy(defs[name]))
+                    extra = {k: resolve(v) for k, v in node.items() if k != '$ref'}
+                    return {**base, **extra}
+            return {k: resolve(v) for k, v in node.items() if k != '$defs'}
+        if isinstance(node, list):
+            return [resolve(item) for item in node]
+        return node
+
+    return resolve(copy.deepcopy(schema))
+
+
+class _ExecuteCandidateTool(ProposalEnvelope):
+    _tool_name: ClassVar[str] = 'execute_candidate'
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema: Any, handler: Any) -> dict[str, Any]:
+        from ..research.runtime_protocol import action_tool_schemas
+        return _inline_defs(action_tool_schemas()[cls._tool_name])
+
+
+class _ReviseHypothesisTool(ProposalEnvelope):
+    _tool_name: ClassVar[str] = 'revise_hypothesis'
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema: Any, handler: Any) -> dict[str, Any]:
+        from ..research.runtime_protocol import action_tool_schemas
+        return _inline_defs(action_tool_schemas()[cls._tool_name])
+
+
+class _StopPlanningTool(ProposalEnvelope):
+    _tool_name: ClassVar[str] = 'stop_planning'
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema: Any, handler: Any) -> dict[str, Any]:
+        from ..research.runtime_protocol import action_tool_schemas
+        return _inline_defs(action_tool_schemas()[cls._tool_name])
+
+
+_TOOL_MODELS = {
+    'execute_candidate': _ExecuteCandidateTool,
+    'revise_hypothesis': _ReviseHypothesisTool,
+    'stop_planning': _StopPlanningTool,
+}
+_TOOL_DESCRIPTIONS = {
+    'execute_candidate': 'Propose executing one unexecuted registered candidate. Omit hypothesis_id and revision.',
+    'revise_hypothesis': 'Propose appending a revised hypothesis version for an unexecuted candidate using prior dev evidence_refs. Omit candidate_id.',
+    'stop_planning': 'Stop planning further experiments. Uses only kind, rationale, and evidence_refs; omit candidate_id, hypothesis_id, and revision.',
+}
 
 
 def _endpoint(base_url):
@@ -61,8 +122,9 @@ def _cause_with_category(error):
 def _instructions():
     from ..research.runtime_protocol import decision_schema
     return (
-        'Call exactly one registered tool. The arguments are one object with action and an optional assessment. '
-        'action.kind must equal the called tool name and must use the field names in this schema. '
+        'Call exactly one registered tool. Each tool uses its registered action schema and optional assessment. '
+        'action.kind must equal the called tool name and must use only the allowed field names in that tool schema '
+        '(stop_planning omits candidate_id, hypothesis_id, and revision). '
         'Use only identifiers present in the user context.\n'
         + json.dumps(decision_schema(), ensure_ascii=False, sort_keys=True)
     )
@@ -78,15 +140,17 @@ def _retry_message(error):
 class _StreamingChatModel:
     """Build after pydantic-ai imports so the offline package check stays local."""
 
-    def __new__(cls, model_name, *, provider, observer, allow_tool_forcing=True):
+    def __new__(cls, model_name, *, provider, observer, allow_tool_forcing=True, registered_tools=None):
         from pydantic_ai.messages import ToolCallPart
         from pydantic_ai.models.openai import OpenAIChatModel
+        allowed_tools = set(_TOOLS if registered_tools is None else registered_tools)
 
         class StreamingOpenAIChatModel(OpenAIChatModel):
             def __init__(self):
                 super().__init__(model_name, provider=provider)
                 self._observer = observer
                 self._allow_tool_forcing = allow_tool_forcing
+                self._registered_tools = allowed_tools
 
             def _supports_tool_forcing(self, model_settings, model_request_parameters):
                 if not self._allow_tool_forcing:
@@ -100,6 +164,31 @@ class _StreamingChatModel:
                     response = streamed.get()
                 names = [part.tool_name for part in response.parts if isinstance(part, ToolCallPart)]
                 self._observer(response, names)
+                from ..research.runtime_protocol import _payload
+                for part in response.parts:
+                    if (
+                        isinstance(part, ToolCallPart)
+                        and isinstance(part.args, str)
+                        and part.tool_name in self._registered_tools
+                    ):
+                        try:
+                            parsed = _payload(part.args)
+                        except ProtocolError as err:
+                            part.args = {
+                                '__raw_json_error__': list(
+                                    getattr(err, 'details', None) or [{'path': '$', 'rule': 'json_invalid'}]
+                                )
+                            }
+                        else:
+                            if not isinstance(parsed, dict):
+                                part.args = {'__raw_json_error__': [{'path': '$', 'rule': 'dict_type'}]}
+                            elif '__raw_json_error__' in parsed:
+                                # The sentinel is reserved for this interceptor; a model that
+                                # supplies it is spoofing a parser error and must not get its
+                                # own path/rule text echoed back into errors or feedback.
+                                part.args = {
+                                    '__raw_json_error__': [{'path': '$', 'rule': 'extra_forbidden'}]
+                                }
                 return response
 
         return StreamingOpenAIChatModel()
@@ -107,6 +196,11 @@ class _StreamingChatModel:
 
 class PydanticPlannerClient:
     """One logical planning request: at most the original call and one correction."""
+
+    tool_names = _TOOLS
+    tool_models = _TOOL_MODELS
+    tool_descriptions = _TOOL_DESCRIPTIONS
+    use_repair_feedback = True
 
     def __init__(self, base_url, model, *, api_key=None, request_budget=None,
                  diagnostics_dir=None, request_limits=None, inner_transport=None):
@@ -134,6 +228,25 @@ class PydanticPlannerClient:
     async def _decide(self, context, *, validate_action, on_event, logical_request_id,
                       cancel_event, on_progress, agent_type, retry_type, tool_output):
         tool_names = getattr(self, 'tool_names', _TOOLS)
+        is_custom_parser = hasattr(self, 'parse_action')
+        has_custom_models = (
+            'tool_models' in self.__dict__
+            or any('tool_models' in cls.__dict__ for cls in type(self).__mro__ if cls is not PydanticPlannerClient)
+        )
+        has_custom_descriptions = (
+            'tool_descriptions' in self.__dict__
+            or any('tool_descriptions' in cls.__dict__ for cls in type(self).__mro__ if cls is not PydanticPlannerClient)
+        )
+        tool_models = (
+            getattr(self, 'tool_models', _TOOL_MODELS)
+            if (not is_custom_parser or has_custom_models)
+            else {}
+        )
+        tool_descriptions = (
+            getattr(self, 'tool_descriptions', _TOOL_DESCRIPTIONS)
+            if (not is_custom_parser or has_custom_descriptions)
+            else {}
+        )
         operation = LogicalOperation(logical_request_id, max_attempts=2, limits=self.request_limits,
                                      cancel_event=cancel_event)
         client, transport = build_openai_client(
@@ -145,9 +258,20 @@ class PydanticPlannerClient:
         pending_lock = threading.Lock()
 
         def emit(kind, **extra):
+            event_tag = extra.pop('event_tag', None)
             attempt = transport.last_attempt
             attempt_index = attempt.attempt_index if attempt is not None else 0
             event_id = digest({'kind': kind, 'logical_request_id': operation.key, 'attempt': attempt_index})
+            if event_tag is not None:
+                with pending_lock:
+                    collides = (kind, event_id) in state['seen']
+                if collides:
+                    event_id = digest({
+                        'kind': kind,
+                        'logical_request_id': operation.key,
+                        'attempt': attempt_index,
+                        'tag': event_tag,
+                    })
             event = {'kind': kind, 'event_id': event_id, 'attempt_index': attempt_index,
                      'logical_request_id': operation.key, **extra}
             if kind == 'model_response_rejected':
@@ -160,10 +284,11 @@ class PydanticPlannerClient:
                     if isinstance(item, dict) and item.get('action_kind'):
                         event.setdefault('action_kind', item['action_kind'])
                         break
-            if kind == 'model_response_received' and attempt is not None:
+            if kind in {'model_response_received', 'model_response_rejected'} and attempt is not None:
                 response = attempt.snapshot(api_key=self.api_key).get('raw_response') or ''
-                event['response'] = response
-                event['response_sha256'] = digest(response)
+                event.setdefault('response_sha256', digest(response))
+                if kind == 'model_response_received':
+                    event['response'] = response
             with pending_lock:
                 if (kind, event_id) in state['seen']:
                     return
@@ -181,14 +306,16 @@ class PydanticPlannerClient:
 
         def observe(_response, names):
             emit('model_response_received')
-            if names and any(name not in tool_names for name in names):
+            if not names:
+                emit('model_response_rejected', details=[{'path': 'action', 'rule': 'parseable_registered_tool'}])
+            elif any(name not in tool_names for name in names):
                 emit('model_response_rejected', details=[{'path': 'tool', 'rule': 'registered_tool'}])
 
         from pydantic_ai.providers.openai import OpenAIProvider
         limits = request_output_limits(self.base_url, self.model)
         model = _StreamingChatModel(
             self.model, provider=OpenAIProvider(openai_client=client), observer=observe,
-            allow_tool_forcing='thinking_budget' not in limits)
+            allow_tool_forcing='thinking_budget' not in limits, registered_tools=tool_names)
         settings = None
         if 'thinking_budget' in limits:
             settings = {
@@ -198,38 +325,117 @@ class PydanticPlannerClient:
             }
         agent = agent_type(
             model,
-            output_type=[tool_output(ProposalEnvelope, name=name, strict=False, max_retries=1,
-                                     description='Propose this registered research action.')
-                         for name in tool_names],
+            output_type=[
+                tool_output(
+                    tool_models.get(name, ProposalEnvelope),
+                    name=name,
+                    strict=False,
+                    max_retries=1,
+                    description=tool_descriptions.get(name, 'Propose this registered research action.'),
+                )
+                for name in tool_names
+            ],
             retries=1,
             model_settings=settings,
             instructions=self.instructions() if hasattr(self, 'instructions') else _instructions())
 
         @agent.output_validator
-        async def _validate(_ctx, output: ProposalEnvelope) -> ProposalEnvelope:
+        async def _validate(ctx, output: ProposalEnvelope) -> ProposalEnvelope:
             # Async validators stay on the caller's event-loop thread. A sync
             # validator is offloaded by Pydantic AI and cannot read its SQLite
             # research session safely.
             state['error'] = None
-            payload = {'action': dict(output.action), 'assessment': output.assessment}
+            tool_name = getattr(ctx, 'tool_name', None) or getattr(type(output), '_tool_name', None)
+            extra_fields = dict(output.model_extra or {})
+            if output.action is not None:
+                raw_args: dict[str, Any] = {'action': output.action, 'assessment': output.assessment, **extra_fields}
+            elif extra_fields:
+                raw_args = {**extra_fields}
+                if output.assessment is not None:
+                    raw_args['assessment'] = output.assessment
+            elif output.assessment is not None:
+                raw_args = {'assessment': output.assessment}
+            else:
+                raw_args = {}
+            raw_kind = (
+                raw_args['action'].get('kind')
+                if isinstance(raw_args.get('action'), dict)
+                else raw_args.get('kind')
+            )
+            allowed_kinds = set(tool_names) | set(_TOOLS)
+            safe_action_kind = (
+                raw_kind if isinstance(raw_kind, str) and raw_kind in allowed_kinds
+                else (tool_name if isinstance(tool_name, str) and tool_name in allowed_kinds else None)
+            )
+            effective_tool = tool_name if isinstance(tool_name, str) else (safe_action_kind or '')
+            use_runtime_protocol = (effective_tool in _TOOLS) and not is_custom_parser
             try:
-                from ..research.runtime_protocol import parse_action
-                action = self.parse_action(payload['action']) if hasattr(self, 'parse_action') else parse_action(payload['action'])
+                from ..research.runtime_protocol import _protocol_error, normalize_tool_payload, parse_action
+                if (
+                    '__raw_json_error__' in extra_fields
+                    and len(extra_fields) == 1
+                    and output.action is None
+                    and output.assessment is None
+                ):
+                    raw_err = extra_fields['__raw_json_error__']
+                    details = (
+                        [
+                            {'path': item['path'], 'rule': item['rule']}
+                            for item in raw_err
+                            if isinstance(item, dict) and 'path' in item and 'rule' in item
+                        ]
+                        if isinstance(raw_err, list) else []
+                    )
+                    raise _protocol_error(details or [{'path': '$', 'rule': 'json_invalid'}])
+                if use_runtime_protocol:
+                    payload = normalize_tool_payload(effective_tool, raw_args)
+                    action = parse_action(payload['action'])
+                else:
+                    if isinstance(output.action, dict):
+                        if set(raw_args) - {'action', 'assessment'}:
+                            err = ProtocolError('Runtime protocol validation failed')
+                            err.details = [{'path': '<unknown>', 'rule': 'extra_forbidden'}]
+                            raise err
+                        payload = {'action': dict(output.action), 'assessment': output.assessment}
+                    elif output.action is not None:
+                        err = ProtocolError('Runtime protocol validation failed')
+                        err.details = [{'path': 'action', 'rule': 'dict_type'}]
+                        raise err
+                    elif extra_fields:
+                        flat_action = dict(extra_fields)
+                        if effective_tool and 'kind' not in flat_action:
+                            flat_action['kind'] = effective_tool
+                        payload = {'action': flat_action, 'assessment': output.assessment}
+                    else:
+                        err = ProtocolError('Runtime protocol validation failed')
+                        err.details = [{'path': 'action', 'rule': 'missing'}]
+                        raise err
+                    action = (
+                        self.parse_action(payload['action'])
+                        if is_custom_parser
+                        else parse_action(payload['action'])
+                    )
                 if action.kind not in tool_names:
                     raise ProtocolError('Runtime protocol validation failed')
                 validate_action(action)
             except ProtocolError as error:
                 state['error'] = error
-                details = json.loads(_retry_message(error))
-                action_kind = payload.get('action', {}).get('kind')
-                if isinstance(details, list) and action_kind:
+                if use_runtime_protocol and getattr(self, 'use_repair_feedback', True):
+                    from ..research.runtime_protocol import format_repair_feedback
+                    feedback = format_repair_feedback(error, action_kind=safe_action_kind, context=context)
+                    details = list(feedback['validation_errors'])
+                    emit('model_response_rejected', details=details, action_kind=safe_action_kind)
+                    raise retry_type(canonical(feedback)) from None
+                retry_text = _retry_message(error)
+                details = json.loads(retry_text)
+                if isinstance(details, list) and safe_action_kind:
                     for item in details:
                         if isinstance(item, dict):
-                            item.setdefault('action_kind', action_kind)
-                emit('model_response_rejected', details=details, action_kind=action_kind)
-                raise retry_type(_retry_message(error)) from None
+                            item.setdefault('action_kind', safe_action_kind)
+                emit('model_response_rejected', details=details, action_kind=safe_action_kind)
+                raise retry_type(retry_text) from None
             state['payload'] = payload
-            emit('model_output_accepted')
+            emit('model_output_accepted', action_kind=action.kind)
             return output
 
         try:

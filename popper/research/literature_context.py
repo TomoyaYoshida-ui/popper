@@ -229,7 +229,7 @@ def claimed_literature_ids(raw):
         return None
     present = [key for key in CLAIM_FIELDS if key in raw]
     kind = raw.get('kind')
-    if kind not in LITERATURE_KINDS and not present:
+    if (not isinstance(kind, str) or kind not in LITERATURE_KINDS) and not present:
         return None
     found = []
     for key in present:
@@ -240,7 +240,7 @@ def claimed_literature_ids(raw):
 def literature_claim_from(raw, literature_ids):
     kind = raw.get('kind') if isinstance(raw, dict) else None
     rationale = raw.get('rationale') if isinstance(raw, dict) else None
-    if kind not in LITERATURE_KINDS or not isinstance(rationale, str) or not rationale.strip():
+    if not isinstance(kind, str) or kind not in LITERATURE_KINDS or not isinstance(rationale, str) or not rationale.strip():
         raise literature_error('文献动作缺少合法说明', 'action.rationale', 'required')
     refs = raw.get('evidence_refs', [])
     if refs is None:

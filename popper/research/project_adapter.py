@@ -251,11 +251,28 @@ class RegisteredProjectAdapter:
                                 'definition': 'Registered evaluator repeat unit', 'legacy_derived': True})
         effect = protocol.get('effect', 'relative_mae_improvement' if self.comparison_schema() == 'figs-grouped-ci/v1'
                               else 'direction_normalized_absolute_metric_difference')
+        analysis_scopes = protocol.get('analysis_scopes') or {}
+        scope_mapping = {
+            'primary_dev_scope_id': self.primary_scope_id('dev'),
+            'primary_confirmation_scope_id': self.primary_scope_id('confirmation'),
+            'scopes': [
+                {
+                    'scope_id': s['scope_id'],
+                    'split': s['split'],
+                    'role': s['role'],
+                    'label': s['label'],
+                    'applicability': s['applicability'],
+                    'selector_prefix': analysis_scopes.get(s['scope_id']),
+                }
+                for s in self._scopes.values()
+            ],
+        }
         result = {'schema': 'registered-project-adapter/v1', 'objective': self.spec['objective'],
             'comparison_schema': self.comparison_schema(), 'artifact_validator': protocol.get('artifact_validator'),
             'metric': metric, 'effect_definition': effect, 'analysis_unit': analysis_unit,
             'training_seeds': self.spec.get('seeds', []), 'baseline': self.spec['baseline'],
             'scopes': list(self._scopes.values()), 'primary_scope_id': self.primary_scope_id(),
+            'scope_mapping': scope_mapping,
             'selection_metric': self._selection_metric(),
             'statistical_rule': {k: protocol[k] for k in ('confidence', 'bootstrap_samples', 'minimum_units', 'minimum_groups') if k in protocol},
             'candidate_space': self.candidate_space(), 'feature_schema': self._features,

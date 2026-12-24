@@ -8,6 +8,7 @@ separately parsed action.
 from __future__ import annotations
 
 import json
+import re
 from typing import Annotated, Any, Literal
 
 from pydantic import (BaseModel, ConfigDict, Field, StringConstraints,
@@ -98,6 +99,60 @@ class DecisionEnvelope(RuntimeProposal):
     )
 
 
+class ExecuteCandidateEnvelope(RuntimeProposal):
+    """Tool envelope for execute_candidate."""
+
+    action: ExecuteCandidate
+    assessment: AgentAssessment | None = Field(
+        default=None,
+        description="Optional unverified interpretation. It is separate from any execution or stopping proposal.",
+    )
+
+
+class ReviseHypothesisEnvelope(RuntimeProposal):
+    """Tool envelope for revise_hypothesis."""
+
+    action: ReviseHypothesis
+    assessment: AgentAssessment | None = Field(
+        default=None,
+        description="Optional unverified interpretation. It is separate from any execution or stopping proposal.",
+    )
+
+
+class StopPlanningEnvelope(RuntimeProposal):
+    """Tool envelope for stop_planning."""
+
+    action: StopPlanning
+    assessment: AgentAssessment | None = Field(
+        default=None,
+        description="Optional unverified interpretation. It is separate from any execution or stopping proposal.",
+    )
+
+
+_ACTION_ENVELOPES = {
+    "execute_candidate": ExecuteCandidateEnvelope,
+    "revise_hypothesis": ReviseHypothesisEnvelope,
+    "stop_planning": StopPlanningEnvelope,
+}
+_REGISTERED_TOOL_NAMES = frozenset(_ACTION_ENVELOPES)
+_ACTION_FIELD_CONTRACT = {
+    "execute_candidate": {
+        "allowed_fields": ["kind", "candidate_id", "rationale", "evidence_refs"],
+        "forbidden_fields": ["hypothesis_id", "revision"],
+    },
+    "revise_hypothesis": {
+        "allowed_fields": [
+            "kind", "hypothesis_id", "mechanism", "applicability",
+            "predictions", "rationale", "evidence_refs",
+        ],
+        "forbidden_fields": ["candidate_id"],
+    },
+    "stop_planning": {
+        "allowed_fields": ["kind", "rationale", "evidence_refs"],
+        "forbidden_fields": ["candidate_id", "hypothesis_id", "revision"],
+    },
+}
+
 _ACTION_ADAPTER = TypeAdapter(RuntimeAction)
 _SAFE_PATH_COMPONENTS = frozenset(
     {"action", "assessment", "execute_candidate", "revise_hypothesis", "stop_planning"}
@@ -105,6 +160,10 @@ _SAFE_PATH_COMPONENTS = frozenset(
                           AgentAssessment, DecisionEnvelope)
        for name in model.model_fields}
 )
+_SAFE_FEEDBACK_SEGMENTS = _SAFE_PATH_COMPONENTS | frozenset({
+    "$", "tool", "fulltext", "fulltext_ids", "scoop", "scoop_ids", "literature", "literature_ids", "<unknown>",
+})
+_SAFE_RULE_RE = re.compile(r"^[a-z0-9_]{1,80}$")
 
 
 def _protocol_error(details: list[dict[str, str]]) -> ProtocolError:
@@ -188,18 +247,171 @@ def decision_schema() -> dict[str, Any]:
     return DecisionEnvelope.model_json_schema(mode="validation")
 
 
+def action_tool_schemas() -> dict[str, dict[str, Any]]:
+    """Generate strict per-action JSON schemas keyed by registered tool name."""
+    return {
+        name: model.model_json_schema(mode="validation")
+        for name, model in _ACTION_ENVELOPES.items()
+    }
+
+
+def normalize_tool_payload(tool_name: str, raw_args: Any) -> dict[str, Any]:
+    """Normalize wrapped or flat tool arguments into {'action': ..., 'assessment': ...}."""
+    data = _payload(raw_args)
+    if not isinstance(data, dict):
+        raise _protocol_error([{"path": "$", "rule": "dict_type"}])
+    if not isinstance(tool_name, str) or tool_name not in _REGISTERED_TOOL_NAMES:
+        raise _protocol_error([{"path": "action.kind", "rule": "tool_name_mismatch"}])
+    if "action" in data:
+        if set(data) - {"action", "assessment"}:
+            raise _protocol_error([{"path": "<unknown>", "rule": "extra_forbidden"}])
+        raw_action = data["action"]
+        if not isinstance(raw_action, dict):
+            raise _protocol_error([{"path": "action", "rule": "dict_type"}])
+        action = dict(raw_action)
+        if "kind" in action and action["kind"] != tool_name:
+            raise _protocol_error([{"path": "action.kind", "rule": "tool_name_mismatch"}])
+        return {"action": action, "assessment": data.get("assessment")}
+    assessment = data.get("assessment")
+    flat_action = {k: v for k, v in data.items() if k != "assessment"}
+    if not flat_action:
+        raise _protocol_error([{"path": "action", "rule": "missing"}])
+    if "kind" in flat_action and flat_action["kind"] != tool_name:
+        raise _protocol_error([{"path": "action.kind", "rule": "tool_name_mismatch"}])
+    flat_action["kind"] = tool_name
+    return {"action": flat_action, "assessment": assessment}
+
+
+def _sanitize_feedback_path(path: Any) -> str:
+    if not isinstance(path, str) or not path:
+        return "action"
+    if path == "$":
+        return "$"
+    parts = path.split(".")
+    safe_parts = []
+    for part in parts:
+        base = re.sub(r"(\[\d+\])+$", "", part)
+        suffix = part[len(base):]
+        if base in _SAFE_FEEDBACK_SEGMENTS:
+            safe_parts.append(base + suffix)
+        else:
+            safe_parts.append("<unknown>" + suffix)
+    return ".".join(safe_parts) or "action"
+
+
+def _sanitize_validation_errors(error: ProtocolError) -> list[dict[str, str]]:
+    raw_details = getattr(error, "details", None)
+    if not isinstance(raw_details, list) or not raw_details:
+        details = [{"path": "action", "rule": "registered_action_or_evidence"}]
+    else:
+        details = []
+        for item in raw_details:
+            if not isinstance(item, dict):
+                continue
+            path = _sanitize_feedback_path(item.get("path"))
+            raw_rule = item.get("rule")
+            rule = raw_rule if isinstance(raw_rule, str) and _SAFE_RULE_RE.fullmatch(raw_rule) else "invalid_value"
+            details.append({"path": path, "rule": rule})
+        if not details:
+            details = [{"path": "action", "rule": "registered_action_or_evidence"}]
+    if any(item["rule"] == "union_tag_not_found" for item in details) and not any(
+        item["path"] == "action.kind" for item in details
+    ):
+        details.append({"path": "action.kind", "rule": "required"})
+    return details
+
+
+def format_repair_feedback(
+    error: ProtocolError,
+    *,
+    action_kind: str | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return secret-free, structured contract-repair guidance for a single retry."""
+    safe_kind = action_kind if isinstance(action_kind, str) and action_kind in _ACTION_FIELD_CONTRACT else None
+    if safe_kind is not None:
+        allowed_fields: Any = list(_ACTION_FIELD_CONTRACT[safe_kind]["allowed_fields"])
+        forbidden_fields: Any = list(_ACTION_FIELD_CONTRACT[safe_kind]["forbidden_fields"])
+    else:
+        allowed_fields = {k: list(v["allowed_fields"]) for k, v in _ACTION_FIELD_CONTRACT.items()}
+        forbidden_fields = {k: list(v["forbidden_fields"]) for k, v in _ACTION_FIELD_CONTRACT.items()}
+
+    eligible_execute: list[str] = []
+    eligible_revise: list[str] = []
+    available_refs: list[str] = []
+    stop_allowed = True
+
+    if isinstance(context, dict):
+        surface = context.get("action_surface")
+        if isinstance(surface, dict):
+            exec_surface = surface.get("execute_candidate") or {}
+            rev_surface = surface.get("revise_hypothesis") or {}
+            stop_surface = surface.get("stop_planning") or {}
+            eligible_execute = [
+                x for x in (exec_surface.get("eligible_candidate_ids") or [])
+                if isinstance(x, str)
+            ]
+            eligible_revise = [
+                x for x in (rev_surface.get("eligible_hypothesis_ids") or [])
+                if isinstance(x, str)
+            ]
+            available_refs = [
+                x for x in (rev_surface.get("available_evidence_refs") or [])
+                if isinstance(x, str)
+            ]
+            stop_allowed = bool(stop_surface.get("allowed", True))
+        else:
+            candidates = context.get("candidates") or []
+            unexecuted = [
+                c["hypothesis_id"]
+                for c in candidates
+                if isinstance(c, dict) and isinstance(c.get("hypothesis_id"), str) and not c.get("executed")
+            ]
+            remaining = context.get("remaining_experiments")
+            eligible_execute = (
+                list(unexecuted)
+                if (remaining is None or (type(remaining) is int and remaining > 0))
+                else []
+            )
+            eligible_revise = list(unexecuted)
+            available_refs = sorted({
+                ref
+                for item in (context.get("raw_evidence") or [])
+                if isinstance(item, dict)
+                for ref in (item.get("evidence_refs") or [])
+                if isinstance(ref, str)
+            })
+            stop_allowed = True
+
+    return {
+        "validation_errors": _sanitize_validation_errors(error),
+        "action_kind": safe_kind,
+        "allowed_fields": allowed_fields,
+        "forbidden_fields": forbidden_fields,
+        "eligible_execute_candidate_ids": eligible_execute,
+        "eligible_revise_hypothesis_ids": eligible_revise,
+        "available_evidence_refs": available_refs,
+        "stop_allowed": stop_allowed,
+    }
+
+
 def decision_instructions() -> str:
     """Use the same typed schema and descriptions as validation, not a second contract."""
     return (
         "Return one JSON object conforming to the following schema. "
         "The field descriptions define action and assessment semantics. "
-        "Use registered IDs and evidence references from the provided context.\n"
+        "Use registered IDs and evidence references from the provided context. "
+        "Per-action field rules: stop_planning omits candidate_id, hypothesis_id, and revision; "
+        "revise_hypothesis omits candidate_id and requires nonempty evidence_refs; "
+        "execute_candidate omits hypothesis_id and revision.\n"
         + json.dumps(decision_schema(), ensure_ascii=False, sort_keys=True)
     )
 
 
 __all__ = [
-    "AgentAssessment", "DecisionEnvelope", "ExecuteCandidate", "ReviseHypothesis",
-    "RuntimeAction", "StopPlanning", "decision_instructions", "decision_schema",
+    "AgentAssessment", "DecisionEnvelope", "ExecuteCandidate", "ExecuteCandidateEnvelope",
+    "ReviseHypothesis", "ReviseHypothesisEnvelope", "RuntimeAction", "StopPlanning",
+    "StopPlanningEnvelope", "action_tool_schemas", "decision_instructions",
+    "decision_schema", "format_repair_feedback", "normalize_tool_payload",
     "parse_action", "parse_assessment", "parse_decision",
 ]
