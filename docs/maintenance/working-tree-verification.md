@@ -113,3 +113,35 @@
 
 > 边界说明：本轮真实模型仅跑了 2 个 T02 开发集单元（未开封确认集，未跑全 27 单元队列），尚不能据此推算全队列完成率或宣称已验证真实自主修订能力。
 
+---
+
+## 2026-12-24：M4（Leap 1）残差诊断、开放式代码级假设进化与真实模型闭环验收
+
+**提交链**（分支 `autopilot`，基于 `8e9966c`）：
+`cb9fe29`（M4-1 无泄漏 `DIAG-*` 残差诊断引擎 + `dev_diag / dev_select` 防过拟合拆分）→ `92da3bc`（M4-2 `research-runtime/v3` 开放式代码进化、Windows `win_lowil` 读密封、$\tau_{\text{eff}}(M)$ 多重性惩罚硬弃权与 `Proof Bundle v1` 兼容）→ `04df508`（M4-3 `scripts/run_live_v3_open_evolution_smoke.py` 端到端脚本）→ `05cbc19`（`v3` 上下文注入有界 `editable_code_files` 源码）→ `6004fa8`（`*.maas.aliyuncs.com` 生效 `qwen3.8-flash` `thinking_budget: 1024`）→ `2c79f0c`（`CodeEdit`/`RevisionStore` 统一 LF 落盘，修复 Windows `\r\r\n` 执行行号翻倍）。
+
+### 自动化与离线验证
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| M4-1 全量 `python -m pytest -q --tb=line` + 前端 `npm test` | **1996 passed**, 32 skipped, 764 subtests（0 failed）；前端 **25 files / 172 tests passed**；独立复跑 M4-1 新增 3 测试文件 **37 passed**。 |
+| M4-2 全量 `python -m pytest -q --tb=line` + 前端 `npm test` | **2016 passed**, 33 skipped, 764 subtests（0 failed）；前端 **25 files / 172 tests passed**；独立复跑 M4-2 新增 2 测试文件 **20 passed, 1 skipped**（Linux 内核沙箱在 Windows 跳过）。 |
+| M4-3 离线端到端烟测 `python scripts/run_live_v3_open_evolution_smoke.py --offline-smoke` | 退出码 `0`，`ok: true`；真实 OS 沙箱执行、`DIAG-*` 归因、`H-evo-*` 进化、`dev_select` MAE `28.60 → 0.0174`、多重性门禁放行、单次确认集 `supported_in_scope`、离线 `Proof Bundle` 验真通过。 |
+| `05cbc19` / `6004fa8` / `2c79f0c` 专项回归 | `test_pydantic_planner.py` **28 passed**；`test_v3_open_evolution.py -k "crlf or editable_code_files"` **2 passed**（真实沙箱验证 CRLF 归一化）。 |
+
+### 真实大模型端到端闭环实测（`qwen3.8-flash`，提交 `2c79f0c`）
+
+命令：`.\.venv-reliability\Scripts\python.exe scripts/run_live_v3_open_evolution_smoke.py --out .acceptance/live-v3-open-evolution-smoke-v4 --base-url "https://llm-c2wn8ui67r96360q.cn-beijing.maas.aliyuncs.com/compatible-mode/v1" --model "qwen3.8-flash"`
+
+- **总体结果**：退出码 `0`，`ok: true`，`planner: stopped / agent_stop`，总计 5 次逻辑调用 / 8 次物理发送，**111,565 token**，`unresolved_reserved_tokens: 0`。
+- **多代代码级自主进化（无任何提示注释、`max_lineage_depth: 2`）**：
+  - 基线 `zero`：`dev:slice:s9` MAE `25.95`；初始候选 v1 `linear_partial`：`28.60`（触发 `DIAG-*` 残差归因）。
+  - 首次死代码尝试 `H-evo-85a3`（未改 config 触发新分支）：被执行门禁正确拦截（`UnexecutedRevision`）。
+  - 第 1 代进化 v2 `H-evo-175c`（`REV-2664457c`，新增 `mode="quadratic"`：`return x * x`）：`dev:slice:s9` MAE 降至 **`18.80`**。
+  - 第 2 代进化 v3 `H-evo-eb65`（`REV-dd651daa`，在 v2 基础上进化 `mode="quadratic_scaled"`：`return 2.0 * x * x`）：`dev:slice:s9` MAE 降至 **`11.65`**（`best_improvement = +55.1%` > $\tau_{\text{eff}}(4) = 0.162$，通过多重性门禁）。
+- **单次密封确认集与离线验真**：
+  - 确认集 `test.json` MAE：基线 `zero` `29.36` → 进化 v3 `quadratic_scaled` **`14.66`**（~50% 降幅）；产生 `clm_n6rghvugd6zbjbkk4vq64beojy`（`status: supported_in_scope`，并如实标注 `mechanism_status: unverified` / `does_not_establish_mechanism`）。
+  - `proof_bundle_compiled: true`、`proof_bundle_verified: true`、`holdout_labels_excluded: true`、`store_integrity_ok: true`。
+  - 3 次校验拒绝（`parseable_registered_tool`、`original_sha256_mismatch`、`unknown_evidence`）均在重试中自动修复成功。
+
+
