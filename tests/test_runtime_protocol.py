@@ -174,3 +174,31 @@ def test_envelope_round_trip_includes_separate_unverified_assessment():
     assert isinstance(envelope.assessment, AgentAssessment)
     assert parse_decision(envelope.model_dump_json()) == envelope
     assert parse_assessment(envelope.assessment.model_dump()) == envelope.assessment
+
+
+def test_wire_schemas_omit_single_char_regex_pattern_while_rejecting_blank_text():
+    """Full-string constrained decoders (e.g., Qwen/vLLM) interpret JSON Schema
+    pattern='\\S' as '^\\S$', truncating every string field to 1 char. Keep
+    minLength=1 on the wire and enforce non-blank in Python validation.
+    """
+    from popper.research.runtime_protocol import action_tool_schemas
+
+    for schema in (decision_schema(), *action_tool_schemas().values()):
+        serialized = json.dumps(schema)
+        assert '"pattern": "\\\\S"' not in serialized
+
+    with pytest.raises(ProtocolError):
+        parse_action({
+            "kind": "execute_candidate",
+            "candidate_id": "   \t\n  ",
+            "rationale": "valid",
+            "evidence_refs": [],
+        })
+    parsed = parse_action({
+        "kind": "execute_candidate",
+        "candidate_id": "H-042eafdc12345678",
+        "rationale": "Multi-word rationale with 中文 and spaces.",
+        "evidence_refs": [],
+    })
+    assert parsed.candidate_id == "H-042eafdc12345678"
+

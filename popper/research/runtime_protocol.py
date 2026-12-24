@@ -11,14 +11,22 @@ import json
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import (BaseModel, ConfigDict, Field, StringConstraints,
-                      TypeAdapter, ValidationError)
+from pydantic import (AfterValidator, BaseModel, ConfigDict, Field,
+                      StringConstraints, TypeAdapter, ValidationError)
 
 from ..core import ProtocolError
 
 
+def _require_non_blank(value: str) -> str:
+    if not value.strip():
+        raise ValueError("Value must contain at least one non-whitespace character")
+    return value
+
+
 NonBlankText = Annotated[
-    str, StringConstraints(strict=True, min_length=1, pattern=r"\S")
+    str,
+    StringConstraints(strict=True, min_length=1),
+    AfterValidator(_require_non_blank),
 ]
 EvidenceRefs = list[NonBlankText]
 
