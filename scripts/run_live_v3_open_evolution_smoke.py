@@ -377,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.model,
                 diagnostics_dir=out / "diagnostics",
                 request_budget=budget,
-                request_limits=RequestLimits(total_timeout=180.0, read_timeout=90.0),
+                request_limits=RequestLimits(total=180.0, idle=90.0),
             )
 
         outcome = rt.run(client, sandboxed=True)

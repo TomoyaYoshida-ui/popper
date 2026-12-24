@@ -520,8 +520,13 @@ def request_output_limits(base_url, model):
     Flash to deep thinking. Limit reasoning plus answer explicitly. Do not
     leak these provider fields to other compatible endpoints or models.
     """
-    if (urlparse(base_url).hostname == "maas.qianwenaiapi.com"
-            and model.strip() == "qwen3.8-flash"):
+    host = (urlparse(base_url).hostname or "").lower()
+    is_qianwen_host = (
+        host == "maas.qianwenaiapi.com"
+        or host == "dashscope.aliyuncs.com"
+        or host.endswith(".maas.aliyuncs.com")
+    )
+    if is_qianwen_host and model.strip() == "qwen3.8-flash":
         return {"max_completion_tokens": MODEL_MAX_TOKENS,
                 "enable_thinking": True, "thinking_budget": 1024}
     return {"max_tokens": MODEL_MAX_TOKENS}
