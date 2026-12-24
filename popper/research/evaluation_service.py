@@ -275,6 +275,24 @@ def _equal_unit_group_mean(fold_rows, seed_aligned_preds, evaluator_id, groups):
     return float(statistics.mean(unit_means))
 
 
+def _unit_se_stats(target_rows, seed_aligned_preds, evaluator_id, groups):
+    n_seeds = float(len(seed_aligned_preds))
+    unit_errors = {}
+    for row in target_rows:
+        unit = row_group_key(row, groups) if groups is not None else row["id"]
+        avg_err = sum(
+            row_error(row, aligned[row["id"]], evaluator_id)
+            for aligned in seed_aligned_preds
+        ) / n_seeds
+        unit_errors.setdefault(unit, []).append(avg_err)
+    if not unit_errors:
+        raise ProtocolError("Cannot compute unit_se with zero analysis units")
+    unit_means = [statistics.mean(unit_errors[unit]) for unit in sorted(unit_errors)]
+    n_units = len(unit_means)
+    unit_se = float(statistics.stdev(unit_means) / math.sqrt(n_units)) if n_units > 1 else 0.0
+    return n_units, unit_se
+
+
 def _score_fold_summary(fold_rows, predictions, seed_aligned_preds, evaluator_id, slices, groups):
     per_seed = []
     slice_points = {item["slice_id"]: [] for item in slices}
@@ -294,8 +312,13 @@ def _score_fold_summary(fold_rows, predictions, seed_aligned_preds, evaluator_id
                 "value": score(s_rows, s_preds, evaluator_id, unit=item["seed"]),
             })
     values = [point["value"] for point in per_seed]
+    fold_n_units, fold_unit_se = _unit_se_stats(
+        fold_rows, seed_aligned_preds, evaluator_id, groups
+    )
     summary = {
         "n": len(fold_rows),
+        "n_units": fold_n_units,
+        "unit_se": fold_unit_se,
         "per_seed": per_seed,
         "mean": statistics.mean(values),
         "std": statistics.stdev(values) if len(values) > 1 else 0.0,
@@ -315,9 +338,14 @@ def _score_fold_summary(fold_rows, predictions, seed_aligned_preds, evaluator_id
         sid = registered["slice_id"]
         s_per_seed = slice_points[sid]
         s_vals = [point["value"] for point in s_per_seed]
+        s_n_units, s_unit_se = _unit_se_stats(
+            selected_rows[sid], seed_aligned_preds, evaluator_id, groups
+        )
         slice_entry = {
             "slice_id": sid,
             "n": len(selected_rows[sid]),
+            "n_units": s_n_units,
+            "unit_se": s_unit_se,
             "per_seed": s_per_seed,
             "mean": statistics.mean(s_vals),
             "std": statistics.stdev(s_vals) if len(s_vals) > 1 else 0.0,
@@ -425,6 +453,19 @@ def evaluate_dev_folds_request(request):
     }
 
 
+def _validate_unit_se_fields(entry, label):
+    if "n_units" in entry:
+        if type(entry["n_units"]) is not int or not (1 <= entry["n_units"] <= entry["n"]):
+            raise ProtocolError(f"{label} n_units must be an int in [1, n]")
+    if "unit_se" in entry:
+        if (
+            type(entry["unit_se"]) not in (int, float)
+            or not math.isfinite(entry["unit_se"])
+            or entry["unit_se"] < 0
+        ):
+            raise ProtocolError(f"{label} unit_se must be a finite non-negative number")
+
+
 def _validate_dev_folds_response(response, request):
     expected = {
         "schema_version": DEV_FOLDS_SCHEMA,
@@ -459,6 +500,7 @@ def _validate_dev_folds_response(response, request):
         {"n", "per_seed", "mean", "std", "slices"}
         | ({"group_mean", "per_seed_group_mean"} if has_groups else set())
     )
+    optional_unit_fields = {"n_units", "unit_se"}
     slice_fields = (
         {"slice_id", "n", "per_seed", "mean", "std"}
         | ({"group_mean", "per_seed_group_mean"} if has_groups else set())
@@ -466,10 +508,15 @@ def _validate_dev_folds_response(response, request):
 
     for fold_name, expected_n in (("dev_diag", len(diag_ids)), ("dev_select", len(select_ids))):
         fold = response[fold_name]
-        if not isinstance(fold, dict) or set(fold) != fold_fields:
+        if (
+            not isinstance(fold, dict)
+            or not fold_fields <= set(fold)
+            or not set(fold) <= (fold_fields | optional_unit_fields)
+        ):
             raise ProtocolError(f"{fold_name} fold summary schema is invalid")
         if type(fold["n"]) is not int or fold["n"] != expected_n or fold["n"] < 1:
             raise ProtocolError(f"{fold_name} fold row count mismatch")
+        _validate_unit_se_fields(fold, fold_name)
         values = _validate_points(
             fold["per_seed"], request["expected_seeds"], spec, f"{fold_name} scores"
         )
@@ -518,11 +565,13 @@ def _validate_dev_folds_response(response, request):
         for item in slices:
             if (
                 not isinstance(item, dict)
-                or set(item) != slice_fields
+                or not slice_fields <= set(item)
+                or not set(item) <= (slice_fields | optional_unit_fields)
                 or type(item["n"]) is not int
                 or item["n"] < 1
             ):
                 raise ProtocolError(f"{fold_name} slice schema is invalid")
+            _validate_unit_se_fields(item, f"{fold_name} slice")
             s_values = _validate_points(
                 item["per_seed"], request["expected_seeds"], spec, f"{fold_name} slice scores"
             )

@@ -18,6 +18,9 @@ from pathlib import Path
 
 from ..core import ProtocolError
 
+OPEN_PLANNING_PROTOCOL = 'research-runtime/v3'
+REGISTERED_PLANNING_PROTOCOLS = frozenset({'research-runtime/v1', OPEN_PLANNING_PROTOCOL})
+
 
 class ScientificRuntime:
     """Unified opener for scientific sessions (registered or adaptive fixture)."""
@@ -37,10 +40,28 @@ class ScientificRuntime:
         self.run_dir = Path(run_dir) if run_dir is not None else None
 
     @classmethod
-    def open_registered(cls, run_dir, **controller_kwargs):
+    def open_registered(cls, run_dir, *, profile='v1', **controller_kwargs):
+        if profile not in {'v1', 'v3'}:
+            raise ProtocolError("ScientificRuntime profile 只能是 'v1' 或 'v3'")
         from .controller import ResearchController
         run_dir = Path(run_dir)
         controller = ResearchController(run_dir, **controller_kwargs)
+        if profile == 'v3':
+            try:
+                if hasattr(controller, 'uses_open_planning'):
+                    is_open = controller.uses_open_planning()
+                else:
+                    planning_protocol = (
+                        controller.exp.state()['spec'].get('metadata', {}).get('planning_protocol')
+                    )
+                    is_open = planning_protocol == OPEN_PLANNING_PROTOCOL
+                if not is_open:
+                    raise ProtocolError(
+                        f"profile='v3' 需要 {OPEN_PLANNING_PROTOCOL} 项目"
+                    )
+            except Exception:
+                controller.close()
+                raise
         return cls('registered', controller=controller, run_dir=run_dir)
 
     @classmethod
@@ -63,4 +84,5 @@ def campaign_is_not_scientific_runtime():
         'orchestration_only': True,
         'scientific_authority': 'research_store',
         'confirm_requires': 'research-runtime/v1',
+        'supported_confirm_protocols': ('research-runtime/v1', 'research-runtime/v3'),
     }

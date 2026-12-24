@@ -86,6 +86,15 @@ class _StopPlanningTool(ProposalEnvelope):
         return _inline_defs(action_tool_schemas()[cls._tool_name])
 
 
+class _EvolveHypothesisTool(ProposalEnvelope):
+    _tool_name: ClassVar[str] = 'evolve_hypothesis'
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, core_schema: Any, handler: Any) -> dict[str, Any]:
+        from ..research.runtime_protocol import v3_action_tool_schemas
+        return _inline_defs(v3_action_tool_schemas()[cls._tool_name])
+
+
 _TOOL_MODELS = {
     'execute_candidate': _ExecuteCandidateTool,
     'revise_hypothesis': _ReviseHypothesisTool,
@@ -95,6 +104,20 @@ _TOOL_DESCRIPTIONS = {
     'execute_candidate': 'Propose executing one unexecuted registered candidate. Omit hypothesis_id and revision.',
     'revise_hypothesis': 'Propose appending a revised hypothesis version for an unexecuted candidate using prior dev evidence_refs. Omit candidate_id.',
     'stop_planning': 'Stop planning further experiments. Uses only kind, rationale, and evidence_refs; omit candidate_id, hypothesis_id, and revision.',
+}
+_V3_TOOLS = ('execute_candidate', 'evolve_hypothesis', 'stop_planning')
+_V3_TOOL_MODELS = {
+    'execute_candidate': _ExecuteCandidateTool,
+    'evolve_hypothesis': _EvolveHypothesisTool,
+    'stop_planning': _StopPlanningTool,
+}
+_V3_TOOL_DESCRIPTIONS = {
+    'execute_candidate': _TOOL_DESCRIPTIONS['execute_candidate'],
+    'evolve_hypothesis': (
+        'Propose an evolved hypothesis with substantive Python code edits '
+        '(changed_statement_lines > 0), citing verified dev OBS-* and DIAG-* refs.'
+    ),
+    'stop_planning': _TOOL_DESCRIPTIONS['stop_planning'],
 }
 
 
@@ -119,7 +142,16 @@ def _cause_with_category(error):
     return None
 
 
-def _instructions():
+def _instructions(*, is_v3: bool = False):
+    if is_v3:
+        from ..research.runtime_protocol import v3_action_tool_schemas
+        return (
+            'Call exactly one registered tool. Each tool uses its registered action schema and optional assessment. '
+            'action.kind must equal the called tool name and must use only the allowed field names in that tool schema '
+            '(stop_planning omits candidate_id, hypothesis_id, and revision). '
+            'Use only identifiers present in the user context.\n'
+            + json.dumps(v3_action_tool_schemas(), ensure_ascii=False, sort_keys=True)
+        )
     from ..research.runtime_protocol import decision_schema
     return (
         'Call exactly one registered tool. Each tool uses its registered action schema and optional assessment. '
@@ -227,8 +259,21 @@ class PydanticPlannerClient:
 
     async def _decide(self, context, *, validate_action, on_event, logical_request_id,
                       cancel_event, on_progress, agent_type, retry_type, tool_output):
-        tool_names = getattr(self, 'tool_names', _TOOLS)
+        is_v3 = bool(
+            isinstance(context, dict)
+            and (
+                context.get('planning_protocol') == 'research-runtime/v3'
+                or (
+                    isinstance(context.get('action_surface'), dict)
+                    and context['action_surface'].get('evolve_hypothesis')
+                )
+            )
+        )
         is_custom_parser = hasattr(self, 'parse_action')
+        has_custom_names = (
+            'tool_names' in self.__dict__
+            or any('tool_names' in cls.__dict__ for cls in type(self).__mro__ if cls is not PydanticPlannerClient)
+        )
         has_custom_models = (
             'tool_models' in self.__dict__
             or any('tool_models' in cls.__dict__ for cls in type(self).__mro__ if cls is not PydanticPlannerClient)
@@ -237,16 +282,27 @@ class PydanticPlannerClient:
             'tool_descriptions' in self.__dict__
             or any('tool_descriptions' in cls.__dict__ for cls in type(self).__mro__ if cls is not PydanticPlannerClient)
         )
-        tool_models = (
-            getattr(self, 'tool_models', _TOOL_MODELS)
-            if (not is_custom_parser or has_custom_models)
-            else {}
-        )
-        tool_descriptions = (
-            getattr(self, 'tool_descriptions', _TOOL_DESCRIPTIONS)
-            if (not is_custom_parser or has_custom_descriptions)
-            else {}
-        )
+        if is_v3 and not is_custom_parser:
+            tool_names = getattr(self, 'tool_names', _TOOLS) if has_custom_names else _V3_TOOLS
+            tool_models = getattr(self, 'tool_models', _TOOL_MODELS) if has_custom_models else _V3_TOOL_MODELS
+            tool_descriptions = (
+                getattr(self, 'tool_descriptions', _TOOL_DESCRIPTIONS)
+                if has_custom_descriptions
+                else _V3_TOOL_DESCRIPTIONS
+            )
+        else:
+            tool_names = getattr(self, 'tool_names', _TOOLS)
+            tool_models = (
+                getattr(self, 'tool_models', _TOOL_MODELS)
+                if (not is_custom_parser or has_custom_models)
+                else {}
+            )
+            tool_descriptions = (
+                getattr(self, 'tool_descriptions', _TOOL_DESCRIPTIONS)
+                if (not is_custom_parser or has_custom_descriptions)
+                else {}
+            )
+        runtime_tools = set(_V3_TOOLS) if (is_v3 and not is_custom_parser) else set(_TOOLS)
         operation = LogicalOperation(logical_request_id, max_attempts=2, limits=self.request_limits,
                                      cancel_event=cancel_event)
         client, transport = build_openai_client(
@@ -337,7 +393,7 @@ class PydanticPlannerClient:
             ],
             retries=1,
             model_settings=settings,
-            instructions=self.instructions() if hasattr(self, 'instructions') else _instructions())
+            instructions=self.instructions() if hasattr(self, 'instructions') else _instructions(is_v3=is_v3))
 
         @agent.output_validator
         async def _validate(ctx, output: ProposalEnvelope) -> ProposalEnvelope:
@@ -362,13 +418,13 @@ class PydanticPlannerClient:
                 if isinstance(raw_args.get('action'), dict)
                 else raw_args.get('kind')
             )
-            allowed_kinds = set(tool_names) | set(_TOOLS)
+            allowed_kinds = set(tool_names) | runtime_tools
             safe_action_kind = (
                 raw_kind if isinstance(raw_kind, str) and raw_kind in allowed_kinds
                 else (tool_name if isinstance(tool_name, str) and tool_name in allowed_kinds else None)
             )
             effective_tool = tool_name if isinstance(tool_name, str) else (safe_action_kind or '')
-            use_runtime_protocol = (effective_tool in _TOOLS) and not is_custom_parser
+            use_runtime_protocol = (effective_tool in runtime_tools) and not is_custom_parser
             try:
                 from ..research.runtime_protocol import _protocol_error, normalize_tool_payload, parse_action
                 if (
@@ -388,8 +444,10 @@ class PydanticPlannerClient:
                     )
                     raise _protocol_error(details or [{'path': '$', 'rule': 'json_invalid'}])
                 if use_runtime_protocol:
-                    payload = normalize_tool_payload(effective_tool, raw_args)
-                    action = parse_action(payload['action'])
+                    payload = normalize_tool_payload(
+                        effective_tool, raw_args, allowed_tools=runtime_tools
+                    )
+                    action = parse_action(payload['action'], allow_evolve=is_v3)
                 else:
                     if isinstance(output.action, dict):
                         if set(raw_args) - {'action', 'assessment'}:

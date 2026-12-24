@@ -9,7 +9,7 @@ from pathlib import Path
 from .. import sandbox
 from ..core import (Experiment, ProtocolError, _require_holdout_seal, canonical,
                     dataset, digest, evaluator_pack, file_hash, inside, model_inputs,
-                    read_json, repeat_values, score, write_json)
+                    portable_path, read_json, repeat_values, score, write_json)
 from ..harness import for_policy as harness_for_policy
 from .actions import (ADD_CONTROL, REQUEST_CONFIRMATION, RUN_EXPERIMENT, STOP,
                       CONCLUDE_SCOPE_BOUNDARY, IMPLEMENT_REVISION,
@@ -21,10 +21,11 @@ from .contracts import (Decision, DesignStatus, ExperimentDesign, Hypothesis,
                         StudyStatus)
 from .evaluation_service import IndependentEvaluator, scoring_code_hash
 from .diagnostics import (extract_dev_split_policy,
-                          generate_and_store_diagnostics, partition_dev_rows,
-                          record_failure_diagnostic)
+                          generate_and_store_diagnostics, load_diagnostics,
+                          partition_dev_rows, record_failure_diagnostic)
 from .models import EvidenceDrivenPolicy
 from .revisions import CodeEdit, RevisionStore, source_control_provenance
+from .runtime_facade import OPEN_PLANNING_PROTOCOL, REGISTERED_PLANNING_PROTOCOLS
 from .store import ResearchStore
 from .workers import (JobSpec, LocalWorker, TERMINAL_JOB_STATUSES, Worker,
                       job_invocation, staged_input_artifacts)
@@ -113,9 +114,10 @@ class ResearchController:
         )
         if split_policy is not None:
             planning_protocol = (spec.get("metadata") or {}).get("planning_protocol")
-            if planning_protocol != "research-runtime/v1":
+            if planning_protocol not in REGISTERED_PLANNING_PROTOCOLS:
                 raise ProtocolError(
-                    "dev_split_policy is only permitted with planning_protocol == 'research-runtime/v1'"
+                    "dev_split_policy is only permitted with planning_protocol in "
+                    "{'research-runtime/v1', 'research-runtime/v3'}"
                 )
             partition_dev_rows(
                 dev_rows,
@@ -235,7 +237,7 @@ class ResearchController:
                 _create_hypothesis_and_design(store, manifest, hypothesis_id, hypothesis)
             if 'judgment-protocol.json' in spec.get('provenance_files', []):
                 protocol = read_json(project / 'judgment-protocol.json')
-                for alternate_id in protocol['hypothesis_predictions']:
+                for alternate_id in protocol.get('hypothesis_predictions', {}):
                     if alternate_id in candidate_ids:
                         continue
                     alternate_config = spec['candidates'][0]
@@ -356,9 +358,10 @@ class ResearchController:
         )
         if split_policy is not None:
             planning_protocol = (spec.get("metadata") or {}).get("planning_protocol")
-            if planning_protocol != "research-runtime/v1":
+            if planning_protocol not in REGISTERED_PLANNING_PROTOCOLS:
                 raise ProtocolError(
-                    "dev_split_policy is only permitted with planning_protocol == 'research-runtime/v1'"
+                    "dev_split_policy is only permitted with planning_protocol in "
+                    "{'research-runtime/v1', 'research-runtime/v3'}"
                 )
         return split_policy, protocol
 
@@ -744,6 +747,30 @@ class ResearchController:
                 shutil.rmtree(staging)
             raise
 
+    def _dev_sealed_paths(self, state):
+        spec = state["spec"]
+        candidates = [
+            inside(self.project, spec["test"]),
+            inside(self.project, spec["dev"]),
+        ]
+        for path in (
+            self.project / "oracle-private.json",
+            self.project / ".popper-intake" / "holdout-seal.json",
+            self.project / ".popper-intake" / "holdout.sqlite",
+            self.project / ".popper" / "state.db",
+            self.run_dir / "research.sqlite",
+        ):
+            if path.is_file() and not path.is_symlink():
+                candidates.append(path.resolve())
+        seen = set()
+        result = []
+        for path in candidates:
+            resolved = Path(path).resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                result.append(resolved)
+        return result
+
     def _staged_inputs(self, invocation, inputs_dir, state, rows, config, evaluator_id, *, split='dev'):
         """按声明的输入角色落位输入制品，返回 InputArtifact tuple。
 
@@ -760,7 +787,11 @@ class ResearchController:
                 write_json(target, model_inputs(rows, evaluator_id))
                 sources[role] = (target, file_hash(target))
             elif role == "config":
-                write_json(target, config)
+                staged_config = (
+                    {k: v for k, v in config.items() if k != "_revision_id"}
+                    if isinstance(config, dict) else config
+                )
+                write_json(target, staged_config)
                 sources[role] = (target, file_hash(target))
             else:
                 raise ProtocolError(f"未支持的调用输入角色: {role!r}")
@@ -824,6 +855,26 @@ class ResearchController:
             pack = evaluator_pack(evaluator_id)
             artifacts = self._staged_inputs(
                 pack.invocation(), inputs_dir, state, rows, config, evaluator_id, split=split)
+            protocol = self._registered_protocol_for_state(state)
+            expect_model_audit = (
+                protocol is not None
+                and protocol.get('schema') != 'open-unit-ci/v1'
+            )
+            should_seal_dev = (
+                sandboxed
+                and split == "dev"
+                and (
+                    self.uses_open_planning()
+                    or revision.get("identity", {}).get("kind") != "registered_implementation_dev"
+                )
+            )
+            if sandboxed and split == "test":
+                sealed = [inside(self.project, spec["test"])]
+            elif should_seal_dev:
+                sealed = self._dev_sealed_paths(state)
+            else:
+                sealed = []
+            sealed_arg = tuple(str(p) for p in sealed) if sealed else ()
             seed_specs = []
             # 重复单位取值与 core.evaluate 同源：分析单元域包从本划分数据导出，
             # 训练种子/独立重复域包取预注册 seeds。本处曾经直接读 spec["seeds"]，
@@ -831,7 +882,7 @@ class ResearchController:
             for seed in repeat_values(pack, rows, spec):
                 args, outputs = job_invocation(pack, seed)
                 output = outputs[0]
-                if 'judgment-protocol.json' in spec.get('provenance_files', []):
+                if expect_model_audit:
                     outputs = (*outputs, f'outputs/model-audit-{seed}.json')
                 job = JobSpec(
                     idempotency_key=f"{rid}:seed:{seed}:{split}-v1",
@@ -839,12 +890,12 @@ class ResearchController:
                     design_id=design_id, entrypoint=spec["entrypoint"],
                     args=args, inputs=artifacts, outputs=outputs,
                     timeout_seconds=spec["timeout_seconds"],
-                    mem_limit_mb=spec.get("mem_limit_mb"), sandboxed=sandboxed)
+                    mem_limit_mb=spec.get("mem_limit_mb"), sandboxed=sandboxed,
+                    sealed_reads=sealed_arg)
                 seed_specs.append((seed, job, output))
             # 保留集读隔离窗口必须覆盖整段 Worker 执行（submit→poll→collect→score）：
             # 候选进程在任何时刻都读不到测试标签文件。控制器自身在窗口内不需要
             # 再读该文件——rows 已在窗口外读入内存，scoring 也用内存 rows。
-            sealed = [inside(self.project, spec["test"])] if sandboxed and split == "test" else []
             with sandbox.sealed_reads(sealed):
                 job_ids = [job.job_id for _, job, _ in seed_specs]
                 launched = []
@@ -901,7 +952,7 @@ class ResearchController:
                         raise ProtocolError(
                             f"已注册实现执行失败: {receipt['status']}/{receipt.get('error_type')}")
                     prediction_path = run_dir / pack.invocation().prediction_name(seed)
-                    if 'judgment-protocol.json' in spec.get('provenance_files', []):
+                    if expect_model_audit:
                         audit_bytes = self.worker.read_artifact(job.job_id, f'outputs/model-audit-{seed}.json')
                         (run_dir/f'model-audit-{seed}.json').write_bytes(audit_bytes)
                     self.worker.fetch_artifact(job.job_id, output, prediction_path)
@@ -1034,8 +1085,8 @@ class ResearchController:
             raise ProtocolError('开发执行通道已关闭')
         if hypothesis_id not in self.manifest['candidate_hypothesis_ids']:
             raise ProtocolError('未注册的候选假设')
-        from .project_adapter import RegisteredProjectAdapter
-        adapter = RegisteredProjectAdapter(self)
+        from .project_adapter import project_adapter_for
+        adapter = project_adapter_for(self)
         adapter.require_execution_support()
         if sandboxed: self._require_sandbox_backend()
         control=self.manifest['control_hypothesis_id']
@@ -1047,8 +1098,8 @@ class ResearchController:
                                                     self._current_design_id(control), adapter)
 
     def _compare_registered_development(self, design_id, control_design_id, adapter=None):
-        from .project_adapter import RegisteredProjectAdapter
-        adapter = adapter or RegisteredProjectAdapter(self)
+        from .project_adapter import project_adapter_for
+        adapter = adapter or project_adapter_for(self)
         adapter.preflight()
         primary = adapter.primary_scope_id()
         judgments = []
@@ -1067,11 +1118,13 @@ class ResearchController:
                 'state_version':self.store.get('study',self.manifest['study_id'])['state_version']}
 
     def planning_runtime(self, *, session_id='default', profile='evidence_driven',
-                         max_experiments=None, max_decisions=9):
+                         max_experiments=None, max_decisions=9,
+                         synthesis_reserve_steps=None):
         """Shared typed planning boundary; it never authorizes confirmation."""
         from .runtime import ResearchRuntime
         return ResearchRuntime(self, session_id=session_id, profile=profile,
-                               max_experiments=max_experiments, max_decisions=max_decisions)
+                               max_experiments=max_experiments, max_decisions=max_decisions,
+                               synthesis_reserve_steps=synthesis_reserve_steps)
 
     def revise_registered_hypothesis(self, hypothesis_id, *, mechanism, applicability,
                                      predictions, evidence_refs, expected_version):
@@ -1140,8 +1193,8 @@ class ResearchController:
         if (self.exp.state()['phase'] != 'searching' or self._external_is_frozen()
                 or self._registered_selection() is not None):
             raise ProtocolError('开发执行通道已关闭')
-        from .project_adapter import RegisteredProjectAdapter
-        RegisteredProjectAdapter(self).require_execution_support()
+        from .project_adapter import project_adapter_for
+        project_adapter_for(self).require_execution_support()
         if sandboxed:
             self._require_sandbox_backend()
         control = self.manifest['control_hypothesis_id']
@@ -1210,16 +1263,16 @@ class ResearchController:
             RUN_EXPERIMENT, f"冻结设计 {design_id} 复用预注册候选 {candidate_id}",
             hypothesis_id, alternatives=("保留未执行设计",),
             source="research_controller")
-        if self.uses_registered_planning():
-            from .project_adapter import RegisteredProjectAdapter
-            RegisteredProjectAdapter(self).require_execution_support()
+        if self.uses_registered_planning() or self.uses_open_planning():
+            from .project_adapter import project_adapter_for
+            project_adapter_for(self).require_execution_support()
             if hypothesis_id != candidate_id:
                 raise ProtocolError('新规划项目只能执行绑定预登记预测的候选；新假设需要独立注册的后续项目')
             self.prepare_registered_baseline(sandboxed=True, should_cancel=should_cancel)
         observation = self._execute_development(
             hypothesis_id, proposal, trusted_local=False, sandboxed=True,
             design_id=design_id, config=config, should_cancel=should_cancel)
-        if self.uses_registered_planning():
+        if self.uses_registered_planning() or self.uses_open_planning():
             observation = self._compare_registered_development(design_id,
                 self._current_design_id(self.manifest['control_hypothesis_id']))['observation']
         current = self.store.get("hypothesis", hypothesis_id)
@@ -1384,6 +1437,8 @@ class ResearchController:
             seed_outputs = []
             # 保真度阶梯或域包声明的冒烟子集先跑。失败就不再启动其余单位；
             # 通过后才跑完全部单位。冒烟评分单独记录，不能进入决策或 Claim。
+            sealed = self._dev_sealed_paths(state)
+            sealed_arg = tuple(str(p) for p in sealed)
             for seed in all_seeds:
                 args, outputs = job_invocation(pack, seed)
                 output = outputs[0]
@@ -1394,7 +1449,7 @@ class ResearchController:
                     args=args, inputs=artifacts, outputs=outputs,
                     timeout_seconds=state["spec"]["timeout_seconds"],
                     mem_limit_mb=state["spec"].get("mem_limit_mb"), gpu_count=gpu_count,
-                    require_edit_coverage=True)
+                    require_edit_coverage=True, sealed_reads=sealed_arg)
                 seed_specs.append(spec)
                 seed_outputs.append((seed, output))
             # 异步 submit→poll→collect：控制器不阻塞于单个 seed 的执行，每个 spec 由
@@ -1408,56 +1463,57 @@ class ResearchController:
                 spec.timeout_seconds for spec in seed_specs) * batches + 120.0
             next_to_launch = 0
             in_flight = 0
-            while next_to_launch < len(seed_specs) or in_flight > 0:
-                while next_to_launch < wave_limit and next_to_launch < len(seed_specs) and in_flight < max_in_flight:
-                    self.worker.launch(seed_specs[next_to_launch])
-                    next_to_launch += 1
-                    in_flight += 1
-                statuses = {}
-                while True:
-                    if should_cancel is not None and should_cancel():
-                        for jid in job_ids[:next_to_launch]:
-                            if self.worker.poll(jid)["status"] not in TERMINAL_JOB_STATUSES:
-                                self.worker.cancel(jid)
-                    statuses = {jid: self.worker.poll(jid)
-                                for jid in job_ids[:next_to_launch]}
-                    if any(s["status"] in TERMINAL_JOB_STATUSES
-                           for s in statuses.values()):
-                        break
-                    if time.monotonic() >= deadline:
-                        self.worker.reap_stale(job_ids[:next_to_launch])
+            with sandbox.sealed_reads(sealed):
+                while next_to_launch < len(seed_specs) or in_flight > 0:
+                    while next_to_launch < wave_limit and next_to_launch < len(seed_specs) and in_flight < max_in_flight:
+                        self.worker.launch(seed_specs[next_to_launch])
+                        next_to_launch += 1
+                        in_flight += 1
+                    statuses = {}
+                    while True:
+                        if should_cancel is not None and should_cancel():
+                            for jid in job_ids[:next_to_launch]:
+                                if self.worker.poll(jid)["status"] not in TERMINAL_JOB_STATUSES:
+                                    self.worker.cancel(jid)
                         statuses = {jid: self.worker.poll(jid)
                                     for jid in job_ids[:next_to_launch]}
                         if any(s["status"] in TERMINAL_JOB_STATUSES
                                for s in statuses.values()):
                             break
-                        raise ProtocolError("本地 worker job 未在期限内进入终态")
-                    time.sleep(0.5)
-                in_flight = sum(1 for s in statuses.values()
-                                if s["status"] not in TERMINAL_JOB_STATUSES)
-                if wave_limit < len(seed_specs) and in_flight == 0 and job_ids:
-                    smoke_statuses = [statuses.get(jid, {}).get("status") for jid in job_ids[:wave_limit]]
-                    if smoke_statuses and all(item == "succeeded" for item in smoke_statuses):
-                        wave_limit = len(seed_specs)
-                    elif any(item in TERMINAL_JOB_STATUSES for item in smoke_statuses):
-                        break
-            for spec, (seed, output) in zip(seed_specs[:next_to_launch], seed_outputs[:next_to_launch]):
-                receipt = self.worker.collect(spec.job_id)
-                receipts.append(receipt)
-                if receipt["status"] != "succeeded":
-                    target = (RunStatus.CANCELLED if receipt["status"] == "cancelled" else
-                              RunStatus.INFRA_FAILED if receipt["status"] == "infrastructure_failed"
-                              else RunStatus.IMPLEMENTATION_FAILED)
-                    self.store.runs.set_status(run_id, target)
-                    ledger.settle(reservation["reservation_id"], 1.0)
-                    raise RevisionExecutionError(
-                        revision_id, receipt["status"], receipt.get("error_type"))
-                predictions_dir = self.run_dir / "predictions" / run_id
-                predictions_dir.mkdir(parents=True, exist_ok=True)
-                output_path = predictions_dir / pack.invocation().prediction_name(seed)
-                self.worker.fetch_artifact(spec.job_id, output, output_path)
-                predictions.append({"seed": seed, "path": str(output_path),
-                                    "sha256": file_hash(output_path)})
+                        if time.monotonic() >= deadline:
+                            self.worker.reap_stale(job_ids[:next_to_launch])
+                            statuses = {jid: self.worker.poll(jid)
+                                        for jid in job_ids[:next_to_launch]}
+                            if any(s["status"] in TERMINAL_JOB_STATUSES
+                                   for s in statuses.values()):
+                                break
+                            raise ProtocolError("本地 worker job 未在期限内进入终态")
+                        time.sleep(0.5)
+                    in_flight = sum(1 for s in statuses.values()
+                                    if s["status"] not in TERMINAL_JOB_STATUSES)
+                    if wave_limit < len(seed_specs) and in_flight == 0 and job_ids:
+                        smoke_statuses = [statuses.get(jid, {}).get("status") for jid in job_ids[:wave_limit]]
+                        if smoke_statuses and all(item == "succeeded" for item in smoke_statuses):
+                            wave_limit = len(seed_specs)
+                        elif any(item in TERMINAL_JOB_STATUSES for item in smoke_statuses):
+                            break
+                for spec, (seed, output) in zip(seed_specs[:next_to_launch], seed_outputs[:next_to_launch]):
+                    receipt = self.worker.collect(spec.job_id)
+                    receipts.append(receipt)
+                    if receipt["status"] != "succeeded":
+                        target = (RunStatus.CANCELLED if receipt["status"] == "cancelled" else
+                                  RunStatus.INFRA_FAILED if receipt["status"] == "infrastructure_failed"
+                                  else RunStatus.IMPLEMENTATION_FAILED)
+                        self.store.runs.set_status(run_id, target)
+                        ledger.settle(reservation["reservation_id"], 1.0)
+                        raise RevisionExecutionError(
+                            revision_id, receipt["status"], receipt.get("error_type"))
+                    predictions_dir = self.run_dir / "predictions" / run_id
+                    predictions_dir.mkdir(parents=True, exist_ok=True)
+                    output_path = predictions_dir / pack.invocation().prediction_name(seed)
+                    self.worker.fetch_artifact(spec.job_id, output, output_path)
+                    predictions.append({"seed": seed, "path": str(output_path),
+                                        "sha256": file_hash(output_path)})
             smoke_evaluated = None
             if smoke_count < len(predictions) and not getattr(pack, "units_from_data", False):
                 smoke_state = {**state, "spec": {**state["spec"], "seeds": [
@@ -1792,6 +1848,565 @@ class ResearchController:
                 hypothesis_id, source="tree_search"))
         return self.status()
 
+    def _latest_open_revision_for_hypothesis(self, hypothesis_id):
+        study_id = self.manifest["study_id"]
+        design_ids = set()
+        for design in reversed(self.store.list("design")):
+            if design.get("study_id") != study_id or design.get("hypothesis_id") != hypothesis_id:
+                continue
+            design_ids.add(design["design_id"])
+            proposal = design.get("proposal")
+            if isinstance(proposal, dict) and isinstance(proposal.get("revision_id"), str):
+                rev = self.revisions.verify(proposal["revision_id"])
+                if rev["identity"].get("kind") != "registered_implementation_dev":
+                    return rev["revision_id"]
+        for run in reversed(self.store.list("run")):
+            if run.get("study_id") != study_id or run.get("design_id") not in design_ids:
+                continue
+            rev_id = run.get("revision_id")
+            if isinstance(rev_id, str) and rev_id:
+                rev = self.revisions.verify(rev_id)
+                if rev["identity"].get("kind") != "registered_implementation_dev":
+                    return rev["revision_id"]
+        return None
+
+    def resolve_open_evolution(self, proposal, *, parent_revision_id=None):
+        from .project_adapter import OpenRegisteredProjectAdapter, project_adapter_for
+        from .runtime_protocol import EvolveHypothesis, parse_action
+
+        if not isinstance(proposal, EvolveHypothesis):
+            proposal = parse_action(proposal, allow_evolve=True)
+            if not isinstance(proposal, EvolveHypothesis):
+                raise ProtocolError("evolve_open_hypothesis 需要 EvolveHypothesis 提案")
+        state = self.exp.verify_inputs()
+        adapter = project_adapter_for(self)
+        if not isinstance(adapter, OpenRegisteredProjectAdapter):
+            raise ProtocolError("当前项目未启用开放式研究规划协议 research-runtime/v3")
+        parent_hid = proposal.parent_hypothesis_id
+        if (
+            parent_hid == self.manifest["control_hypothesis_id"]
+            or parent_hid not in self.manifest["candidate_hypothesis_ids"]
+        ):
+            raise ProtocolError("parent_hypothesis_id 必须是当前研究的非对照候选假设")
+        parent_hyp = self.store.get("hypothesis", parent_hid)
+        if parent_hyp is None or parent_hyp.get("study_id") != self.manifest["study_id"]:
+            raise ProtocolError("parent_hypothesis_id 不属于当前研究")
+
+        resolved_parent_rev = (
+            parent_revision_id
+            if parent_revision_id is not None
+            else self._latest_open_revision_for_hypothesis(parent_hid)
+        )
+        if resolved_parent_rev is not None:
+            parent_rev = self.revisions.verify(resolved_parent_rev)
+            if parent_rev["identity"].get("source_input_hashes") != state["input_hashes"]:
+                raise ProtocolError("父 revision 必须属于同一项目输入")
+            code_root = self.revisions.path(resolved_parent_rev) / "code"
+            parent_files = {
+                rel: {
+                    "sha256": file_hash(code_root / rel),
+                    "content": (code_root / rel).read_text(encoding="utf-8"),
+                }
+                for rel in sorted(parent_rev["files"])
+            }
+        else:
+            parent_files = {}
+            for rel in state["spec"]["code_files"]:
+                norm = portable_path(rel)
+                if norm is not None:
+                    parent_files[norm] = {
+                        "sha256": state["input_hashes"][rel],
+                        "content": (self.project / rel).read_text(encoding="utf-8"),
+                    }
+
+        parent_config = self.manifest["configs"][parent_hid]
+        validated = adapter.validate_evolution_proposal(
+            proposal, parent_files=parent_files, parent_config=parent_config
+        )
+        child_identity = {
+            "study_id": self.manifest["study_id"],
+            "parent_hypothesis_id": parent_hid,
+            "parent_revision_id": resolved_parent_rev,
+            "mechanism": proposal.mechanism,
+            "applicability": proposal.applicability,
+            "predictions": list(proposal.predictions),
+            "edits": [
+                {
+                    "path": portable_path(edit.path),
+                    "replacement_sha256": digest(edit.replacement),
+                }
+                for edit in proposal.code_edits
+            ],
+            "config": validated["merged_config"],
+        }
+        child_hypothesis_id = "H-evo-" + digest(child_identity)[:16]
+        child_design_id = _design_id(child_hypothesis_id, 1)
+        edits = []
+        for edit in proposal.code_edits:
+            norm_path = portable_path(edit.path)
+            orig_sha = edit.original_sha256
+            if orig_sha is None and norm_path in parent_files:
+                orig_sha = parent_files[norm_path]["sha256"]
+            edits.append(CodeEdit(norm_path, edit.replacement, orig_sha))
+        return {
+            "state": state,
+            "adapter": adapter,
+            "proposal": proposal,
+            "parent_revision_id": resolved_parent_rev,
+            "parent_files": parent_files,
+            "parent_config": parent_config,
+            "validated": validated,
+            "edits": edits,
+            "child_hypothesis_id": child_hypothesis_id,
+            "child_design_id": child_design_id,
+        }
+
+    def evolve_open_hypothesis(self, proposal, *, expected_version: int,
+                               sandboxed: bool = True, parent_revision_id: str | None = None,
+                               should_cancel=None) -> dict:
+        """Create, freeze, execute in sandbox, and independently score an evolved hypothesis."""
+        if not sandboxed:
+            raise ProtocolError("自主生成代码只能使用 --sandbox，不能 trusted-local 执行")
+        self._require_sandbox_backend()
+        state = self._verify_inputs()
+        self._require_scoring_binding()
+        if not self.uses_open_planning():
+            raise ProtocolError("当前项目未启用开放式研究规划协议 research-runtime/v3")
+        study = self.store.get("study", self.manifest["study_id"])
+        if study["state_version"] != expected_version:
+            raise ProtocolError("假设进化基于陈旧状态版本")
+        if (
+            study["status"] != StudyStatus.ACTIVE.value
+            or state["phase"] != "searching"
+            or self._external_is_frozen()
+            or self._registered_selection() is not None
+        ):
+            raise ProtocolError("开发执行通道已关闭")
+
+        resolved = self.resolve_open_evolution(proposal, parent_revision_id=parent_revision_id)
+        proposal = resolved["proposal"]
+        adapter = resolved["adapter"]
+        adapter.require_execution_support()
+        parent_hid = proposal.parent_hypothesis_id
+        resolved_parent_rev = resolved["parent_revision_id"]
+        child_hypothesis_id = resolved["child_hypothesis_id"]
+        child_design_id = resolved["child_design_id"]
+
+        if not proposal.evidence_refs:
+            err = ProtocolError("进化假设必须引用独立开发观察 OBS-*")
+            err.details = [{"path": "action.evidence_refs", "rule": "evidence_required"}]
+            raise err
+        for ref in proposal.evidence_refs:
+            obs = self.store.get("observation", ref)
+            if (
+                not obs
+                or obs.get("study_id") != self.manifest["study_id"]
+                or not str(obs.get("scope", "")).startswith("dev")
+            ):
+                err = ProtocolError("进化证据不是当前研究的开发观察")
+                err.details = [{"path": "action.evidence_refs", "rule": "unknown_evidence"}]
+                raise err
+
+        diag_entries = load_diagnostics(self.run_dir)
+        known_diags = {d["diag_id"] for d in diag_entries}
+        if not set(proposal.diagnostic_refs) <= known_diags:
+            err = ProtocolError("进化假设引用了未知的诊断制品")
+            err.details = [{"path": "action.diagnostic_refs", "rule": "unknown_diagnostic"}]
+            raise err
+        parent_has_diag = any(d.get("hypothesis_id") == parent_hid for d in diag_entries)
+        parent_hyp = self.store.get("hypothesis", parent_hid)
+        parent_design_ids = {
+            d["design_id"]
+            for d in self.store.list("design")
+            if d.get("study_id") == self.manifest["study_id"] and d.get("hypothesis_id") == parent_hid
+        }
+        parent_has_failed_run = any(
+            r.get("study_id") == self.manifest["study_id"]
+            and r.get("design_id") in parent_design_ids
+            and r.get("status") in {
+                RunStatus.IMPLEMENTATION_FAILED.value,
+                RunStatus.INFRA_FAILED.value,
+                RunStatus.CANCELLED.value,
+            }
+            for r in self.store.list("run")
+        )
+        parent_has_judgment = any(
+            j.get("study_id") == self.manifest["study_id"]
+            and j.get("hypothesis_id") == parent_hid
+            and j.get("new_judgment") in {"refuted", "inconclusive"}
+            for j in self.store.list("judgment")
+        )
+        parent_status_requires_diag = bool(
+            parent_hyp and parent_hyp.get("status") in {
+                HypothesisStatus.INCONCLUSIVE.value,
+                HypothesisStatus.CONTRADICTED_IN_SCOPE.value,
+            }
+        )
+        if (
+            (parent_has_diag or parent_has_failed_run or parent_has_judgment or parent_status_requires_diag)
+            and not proposal.diagnostic_refs
+        ):
+            err = ProtocolError("基于已有诊断或失败/未决假设进化时必须引用 diagnostic_refs")
+            err.details = [{"path": "action.diagnostic_refs", "rule": "diagnostic_ref_required"}]
+            raise err
+
+        revision = self.revisions.create(
+            self.project,
+            child_hypothesis_id,
+            child_design_id,
+            resolved["edits"],
+            actor="open_evolution",
+            parent_revision_id=resolved_parent_rev,
+            require_substantive_change=True,
+            allow_cross_hypothesis_parent=True,
+        )
+        revision_id = revision["revision_id"]
+        revision_sha = file_hash(self.revisions.path(revision_id) / "revision.json")
+        child_config = {**resolved["validated"]["merged_config"], "_revision_id": revision_id}
+
+        control_id = self.manifest["control_hypothesis_id"]
+        control_canon = canonical(self.manifest["configs"][control_id])
+        proposal_meta = {
+            "parent_hypothesis_id": parent_hid,
+            "parent_revision_id": resolved_parent_rev,
+            "revision_id": revision_id,
+            "diagnostic_refs": list(proposal.diagnostic_refs),
+            "evidence_refs": list(proposal.evidence_refs),
+        }
+        with self.store.transaction():
+            existing_hyp = self.store.get("hypothesis", child_hypothesis_id)
+            existing_design = self.store.get("design", child_design_id)
+            if existing_hyp is None:
+                predictions = tuple(proposal.predictions)
+                if self.manifest.get("prediction_contract"):
+                    from .prediction import validate_prediction_text
+                    for text in predictions:
+                        validate_prediction_text(text, self.manifest["scorer_id"])
+                self.store.add_hypothesis(Hypothesis(
+                    child_hypothesis_id,
+                    self.manifest["study_id"],
+                    1,
+                    None,
+                    proposal.mechanism,
+                    proposal.applicability,
+                    predictions,
+                    ("方向统一效应未达到预注册最小有意义阈值",),
+                    ("差异由训练随机性或实现细节解释",),
+                ))
+            elif existing_hyp.get("study_id") != self.manifest["study_id"]:
+                raise ProtocolError("child hypothesis 不属于当前研究")
+            if existing_design is None:
+                self.store.create_design(ExperimentDesign(
+                    child_design_id,
+                    child_hypothesis_id,
+                    interventions=(canonical(child_config),),
+                    control=control_canon,
+                    baseline=control_canon,
+                    metric=self.manifest["metric"]["name"],
+                    scorer_id=self.manifest["scorer_id"],
+                    metric_direction=self.manifest["metric"]["direction"],
+                    analysis_unit=self.manifest.get("repeat_unit", "train_seed"),
+                    splits=("dev", "confirmation"),
+                    seeds=tuple(self.manifest.get("repeat_values", self.manifest["seeds"])),
+                    min_meaningful_effect=self.manifest["min_meaningful_effect"],
+                    status=DesignStatus.DRAFT,
+                    prediction_contract=self.manifest.get("prediction_contract"),
+                    execution_config=child_config,
+                    proposal=proposal_meta,
+                ))
+                self.store.freeze_design(child_design_id)
+            else:
+                if (
+                    existing_design.get("execution_config") != child_config
+                    or existing_design.get("proposal") != proposal_meta
+                ):
+                    raise ProtocolError("child design 与既有记录冲突")
+                if existing_design["status"] == DesignStatus.DRAFT.value:
+                    self.store.freeze_design(child_design_id)
+
+        policy_summary = adapter.synthesis_policy()
+        self.exp.authorize_autonomous_candidate(
+            child_config,
+            max_dev_runs=max(1, int(state["spec"]["budget"])),
+            study_id=self.manifest["study_id"],
+            policy_sha256=digest(policy_summary),
+        )
+        self.manifest["configs"][child_hypothesis_id] = child_config
+        if child_hypothesis_id not in self.manifest["candidate_hypothesis_ids"]:
+            self.manifest["candidate_hypothesis_ids"].append(child_hypothesis_id)
+
+        control_design_id = self._current_design_id(control_id)
+        if self._observation_for_design(control_design_id, "dev") is None:
+            self._execute_development(
+                control_id,
+                ActionProposal(
+                    RUN_EXPERIMENT,
+                    "先执行预注册基线，建立方向统一效应的控制值。",
+                    control_id,
+                    source="research_controller",
+                ),
+                trusted_local=False,
+                sandboxed=True,
+                should_cancel=should_cancel,
+            )
+            self.store.set_hypothesis_status(control_id, 1, HypothesisStatus.INCONCLUSIVE)
+
+        existing_obs = self._observation_for_design(child_design_id, "dev")
+        if existing_obs is not None:
+            self._mark_development_scored(child_hypothesis_id)
+            compared = self._compare_registered_development(
+                child_design_id, control_design_id, adapter
+            )
+            return {
+                "hypothesis_id": child_hypothesis_id,
+                "design_id": child_design_id,
+                "revision_id": revision_id,
+                "observation": compared["observation"],
+                "baseline": compared["baseline"],
+                "judgments": compared["judgments"],
+                "state_version": compared["state_version"],
+            }
+
+        run_id = "RUN-" + digest({"revision_id": revision_id, "split": "dev"})[:24]
+        existing_run = self.store.get("run", run_id)
+        if existing_run and existing_run["status"] in {
+            RunStatus.INFRA_FAILED.value,
+            RunStatus.IMPLEMENTATION_FAILED.value,
+            RunStatus.CANCELLED.value,
+        }:
+            raise RevisionExecutionError(
+                revision_id, existing_run["status"], "PriorTerminalFailure"
+            )
+
+        evo_proposal = ActionProposal(
+            IMPLEMENT_REVISION,
+            f"Open evolution {child_hypothesis_id} CodeRevision={revision_id}",
+            child_hypothesis_id,
+            alternatives=("保留父假设实现",),
+            source="open_evolution",
+        )
+        ledger = self.store.budget(self.manifest["study_id"])
+        core_rid = None
+        core_prior = None
+        core_state = None
+        core_started = 0.0
+        reservation = None
+        try:
+            with self.store.transaction():
+                reservation = ledger.reserve(self.manifest["family_id"], run_id, 1.0)
+                if existing_run is None:
+                    self._record(evo_proposal, budget_request=1.0)
+                    self.store.runs.register(
+                        run_id,
+                        child_design_id,
+                        revision_id=revision_id,
+                        revision_manifest_sha256=revision_sha,
+                    )
+                    self.store.runs.set_status(run_id, RunStatus.RUNNING)
+                elif existing_run["status"] == RunStatus.QUEUED.value:
+                    self.store.runs.set_status(run_id, RunStatus.RUNNING)
+
+            state = self._verify_inputs()
+            receipt_path = self.run_dir / "receipts" / f"{run_id}.json"
+            if existing_run and existing_run["status"] == RunStatus.SUCCEEDED.value:
+                if not receipt_path.is_file():
+                    raise ProtocolError("成功 Run 缺少评估回执，不能猜测 Observation")
+                receipt = read_json(receipt_path)
+                core_result = receipt["core_result"]
+                registered = next(
+                    (r for r in self.exp.results("dev") if r["run_id"] == core_result.get("run_id")),
+                    None,
+                )
+                if registered != core_result:
+                    raise ProtocolError("恢复回执与底层权威 Run 不一致")
+                evaluated = self.evaluator.score_core_result(state, core_result)
+                eval_run_id, predictions, eval_request = self._predictions_from_evaluation(
+                    state, evaluated, core_result=core_result
+                )
+            else:
+                core_rid, core_state, core_prior = self.exp.register_run(child_config, "dev")
+                core_started = time.monotonic()
+                inputs_dir = self.run_dir / "revision-inputs" / revision_id
+                inputs_dir.mkdir(parents=True, exist_ok=True)
+                dev_rows = dataset(self.project / state["spec"]["dev"], state["evaluator_id"])
+                pack = evaluator_pack(state["evaluator_id"])
+                all_seeds = list(repeat_values(pack, dev_rows, state["spec"]))
+                artifacts = self._staged_inputs(
+                    pack.invocation(), inputs_dir, state, dev_rows,
+                    child_config, state["evaluator_id"], split="dev",
+                )
+                sealed = self._dev_sealed_paths(state)
+                sealed_arg = tuple(str(p) for p in sealed)
+                seed_specs = []
+                seed_outputs = []
+                for seed in all_seeds:
+                    args, outputs = job_invocation(pack, seed)
+                    output = outputs[0]
+                    spec = JobSpec(
+                        idempotency_key=f"{run_id}:seed:{seed}:execution-v1",
+                        revision_id=revision_id,
+                        revision_manifest_sha256=revision_sha,
+                        design_id=child_design_id,
+                        entrypoint=revision["entrypoint"],
+                        args=args,
+                        inputs=artifacts,
+                        outputs=outputs,
+                        timeout_seconds=state["spec"]["timeout_seconds"],
+                        mem_limit_mb=state["spec"].get("mem_limit_mb"),
+                        require_edit_coverage=True,
+                        sandboxed=True,
+                        sealed_reads=sealed_arg,
+                    )
+                    seed_specs.append(spec)
+                    seed_outputs.append((seed, output))
+
+                job_ids = [spec.job_id for spec in seed_specs]
+                predictions = []
+                deadline = time.monotonic() + max(
+                    spec.timeout_seconds for spec in seed_specs
+                ) + 120.0
+                with sandbox.sealed_reads(sealed):
+                    launched = []
+                    for spec in seed_specs:
+                        if should_cancel is not None and should_cancel():
+                            for jid in launched:
+                                if self.worker.poll(jid)["status"] not in TERMINAL_JOB_STATUSES:
+                                    self.worker.cancel(jid)
+                            raise ProtocolError("设计执行已取消")
+                        self.worker.launch(spec)
+                        launched.append(spec.job_id)
+                    while True:
+                        if should_cancel is not None and should_cancel():
+                            for jid in job_ids:
+                                if self.worker.poll(jid)["status"] not in TERMINAL_JOB_STATUSES:
+                                    self.worker.cancel(jid)
+                            raise ProtocolError("设计执行已取消")
+                        statuses = {jid: self.worker.poll(jid) for jid in job_ids}
+                        if all(s["status"] in TERMINAL_JOB_STATUSES for s in statuses.values()):
+                            break
+                        if time.monotonic() >= deadline:
+                            self.worker.reap_stale(job_ids)
+                            statuses = {jid: self.worker.poll(jid) for jid in job_ids}
+                            if all(s["status"] in TERMINAL_JOB_STATUSES for s in statuses.values()):
+                                break
+                            raise ProtocolError("本地 worker job 未在期限内进入终态")
+                        time.sleep(0.5)
+                    for spec, (seed, output) in zip(seed_specs, seed_outputs):
+                        receipt = self.worker.collect(spec.job_id)
+                        if receipt["status"] != "succeeded":
+                            target = (
+                                RunStatus.CANCELLED
+                                if receipt["status"] == "cancelled"
+                                else RunStatus.INFRA_FAILED
+                                if receipt["status"] == "infrastructure_failed"
+                                else RunStatus.IMPLEMENTATION_FAILED
+                            )
+                            self.store.runs.set_status(run_id, target)
+                            if reservation and reservation["status"] == "reserved":
+                                ledger.settle(reservation["reservation_id"], 1.0)
+                            raise RevisionExecutionError(
+                                revision_id, receipt["status"], receipt.get("error_type")
+                            )
+                        predictions_dir = self.run_dir / "predictions" / run_id
+                        predictions_dir.mkdir(parents=True, exist_ok=True)
+                        output_path = predictions_dir / pack.invocation().prediction_name(seed)
+                        self.worker.fetch_artifact(spec.job_id, output, output_path)
+                        predictions.append({
+                            "seed": seed,
+                            "path": str(output_path),
+                            "sha256": file_hash(output_path),
+                        })
+
+                evaluated = self.evaluator.score_artifacts(state, "dev", run_id, predictions)
+                if core_prior is None and core_rid is not None:
+                    core_result = self.exp.build_result(
+                        core_rid,
+                        core_state,
+                        child_config,
+                        "dev",
+                        evaluated["per_seed"],
+                        core_started,
+                        True,
+                    )
+                    self.exp.complete_run(core_rid, core_result)
+                else:
+                    core_result = core_prior
+                (self.run_dir / "receipts").mkdir(parents=True, exist_ok=True)
+                write_json(
+                    receipt_path,
+                    {"core_result": core_result, "evaluation": evaluated},
+                )
+                eval_run_id = (
+                    Path(evaluated["artifact_id"]).parent.name
+                    if isinstance(evaluated, dict)
+                    and isinstance(evaluated.get("artifact_id"), str)
+                    and evaluated["artifact_id"].strip()
+                    else run_id
+                )
+                eval_req_path = (
+                    Path(evaluated["artifact_id"]).parent / "request.json"
+                    if isinstance(evaluated, dict)
+                    and isinstance(evaluated.get("artifact_id"), str)
+                    and evaluated["artifact_id"].strip()
+                    else None
+                )
+                eval_request = (
+                    read_json(eval_req_path)
+                    if eval_req_path is not None and eval_req_path.is_file()
+                    else None
+                )
+
+            self._finalize_dev_folds_and_diagnostics(
+                state=state,
+                run_id=run_id,
+                design_id=child_design_id,
+                hypothesis_id=child_hypothesis_id,
+                evaluated=evaluated,
+                predictions=predictions,
+                eval_run_id=eval_run_id or run_id,
+                eval_request=eval_request,
+            )
+            if self.store.get("run", run_id)["status"] == RunStatus.RUNNING.value:
+                self.store.runs.set_status(run_id, RunStatus.SUCCEEDED)
+            self._record_development_observations(run_id, evaluated)
+            if reservation and reservation["status"] == "reserved":
+                ledger.settle(reservation["reservation_id"], 1.0)
+            self._mark_development_scored(child_hypothesis_id)
+            compared = self._compare_registered_development(
+                child_design_id, control_design_id, adapter
+            )
+            return {
+                "hypothesis_id": child_hypothesis_id,
+                "design_id": child_design_id,
+                "revision_id": revision_id,
+                "observation": compared["observation"],
+                "baseline": compared["baseline"],
+                "judgments": compared["judgments"],
+                "state_version": compared["state_version"],
+            }
+        except Exception as error:
+            current = self.store.get("run", run_id)
+            if current and current["status"] == RunStatus.RUNNING.value:
+                self.store.runs.set_status(run_id, RunStatus.IMPLEMENTATION_FAILED)
+            if core_rid is not None and core_prior is None:
+                try:
+                    self.exp.fail_run(core_rid, type(error).__name__)
+                except Exception:
+                    pass
+            if reservation and reservation["status"] == "reserved":
+                ledger.settle(reservation["reservation_id"], 1.0)
+            self._record_dev_failure_diagnostic(
+                run_id=run_id,
+                design_id=child_design_id,
+                hypothesis_id=child_hypothesis_id,
+                error=error,
+                stage="worker_execution" if isinstance(error, RevisionExecutionError) else "development",
+                state=locals().get("state"),
+            )
+            raise
+        finally:
+            ledger.close()
+
     def run(self, trusted_local=False, sandboxed=False, max_steps=None, auto_confirm=False,
             autonomous_code=False, should_cancel=None, search=None, autonomous_design=False,
             planning_client=None):
@@ -1812,7 +2427,40 @@ class ResearchController:
         if sandboxed:
             self._require_sandbox_backend()
         if autonomous_code and self.harness is None:
-            raise ProtocolError("--autonomous-code 需要支持提案的模型策略或 --harness 接入")
+            if getattr(self, "exp", None) is None or not self.uses_open_planning():
+                raise ProtocolError("--autonomous-code 需要支持提案的模型策略或 --harness 接入")
+        if self.uses_open_planning():
+            if autonomous_code and auto_confirm:
+                raise ProtocolError("自主代码开发与最终确认必须分离；当前版本不允许自动消费确认集")
+            if auto_confirm and self.manifest.get("external_confirmation"):
+                raise ProtocolError("独立确认需先 prepare-confirmation，再导入已签名回执")
+            if self.store.get('study', self.manifest['study_id'])['status'] != StudyStatus.ACTIVE.value:
+                return self.status()
+            if self._registered_selection() is not None:
+                return self.confirm(trusted_local, sandboxed, should_cancel) if auto_confirm else self.status()
+            if hasattr(self.policy, '_call') and planning_client is None:
+                raise ProtocolError('开放规划的模型客户端必须由调用方绑定请求预算')
+            limit = self.exp.state()['spec']['budget']
+            if max_steps is not None:
+                if type(max_steps) is not int or max_steps < 0:
+                    raise ProtocolError('max_steps 必须是非负整数')
+                limit = min(limit, max_steps)
+            runtime = self.planning_runtime(
+                session_id='open-run',
+                max_experiments=limit,
+                synthesis_reserve_steps=1,
+            )
+            planned = runtime.run(
+                planning_client,
+                trusted_local=trusted_local,
+                sandboxed=sandboxed,
+                should_cancel=should_cancel,
+            )
+            if planned['planner']['status'] == 'stopped' and planned['finalist']:
+                self.prepare_registered_selection(selection_receipt=planned['finalist']['selection_receipt'])
+                if auto_confirm:
+                    self.confirm(trusted_local, sandboxed, should_cancel)
+            return {**self.status(), 'planning_runtime': planned}
         if self.uses_registered_planning():
             if autonomous_code or autonomous_design:
                 raise ProtocolError('当前冻结项目适配器未声明生成代码的执行与制品验证权限')
@@ -1992,7 +2640,7 @@ class ResearchController:
 
     def confirm(self, trusted_local=False, sandboxed=False, should_cancel=None):
         """Confirm under the original descriptive development eligibility gate."""
-        if self.uses_registered_planning():
+        if self.uses_registered_planning() or self.uses_open_planning():
             receipt = self.prepare_registered_selection()
             return self.confirm_registered_candidate(receipt['hypothesis_id'],
                 expected_version=receipt['state_version'], selection_receipt=receipt,
@@ -2001,9 +2649,15 @@ class ResearchController:
 
     def uses_registered_planning(self):
         protocol = self.exp.state()['spec'].get('metadata', {}).get('planning_protocol')
-        if protocol not in {None, 'research-runtime/v1'}:
+        if protocol not in {None, 'research-runtime/v1', OPEN_PLANNING_PROTOCOL}:
             raise ProtocolError('未支持的研究规划协议，不能退回旧执行通道')
         return protocol == 'research-runtime/v1'
+
+    def uses_open_planning(self) -> bool:
+        protocol = self.exp.state()['spec'].get('metadata', {}).get('planning_protocol')
+        if protocol not in {None, 'research-runtime/v1', OPEN_PLANNING_PROTOCOL}:
+            raise ProtocolError('未支持的研究规划协议，不能退回旧执行通道')
+        return protocol == OPEN_PLANNING_PROTOCOL
 
     def _registered_selection(self):
         decisions = [d for d in self.store.list('decision')
@@ -2013,14 +2667,14 @@ class ResearchController:
 
     def prepare_registered_selection(self, *, selection_receipt=None):
         """Freeze a verified selection without executing or consuming holdout."""
-        from .project_adapter import RegisteredProjectAdapter
+        from .project_adapter import project_adapter_for
         prior = self._registered_selection()
         if prior is not None:
             if selection_receipt is not None and selection_receipt != prior:
                 raise ProtocolError('已登记确认选择不能替换')
             selection_receipt = prior
         elif selection_receipt is None:
-            selection_receipt = RegisteredProjectAdapter(self).confirmation_selection_receipt()
+            selection_receipt = project_adapter_for(self).confirmation_selection_receipt()
         if selection_receipt is None:
             raise ProtocolError('没有当前版本的有效独立开发证据，不能冻结确认选择')
         return self._register_confirmation_selection(selection_receipt['hypothesis_id'],
@@ -2068,8 +2722,8 @@ class ResearchController:
                     {key: value for key, value in selection_receipt.items()
                      if key != "receipt_sha256"})):
             raise ProtocolError("冻结候选选择回执身份或摘要不合法")
-        from .project_adapter import RegisteredProjectAdapter
-        replay = RegisteredProjectAdapter(self).confirmation_selection_receipt()
+        from .project_adapter import project_adapter_for
+        replay = project_adapter_for(self).confirmation_selection_receipt()
         if replay is None:
             raise ProtocolError("没有当前版本的有效独立开发证据，不能确认")
         # A recorded authorization survives state advances caused by its own
@@ -2168,6 +2822,8 @@ class ResearchController:
                 # 阶段以来未被篡改；任何篡改在这里失败，不会带到 test 集执行。
                 selected_revision = self.revisions.verify(revision["revision_id"])
                 break
+        if selected_revision is not None and not sandboxed:
+            raise ProtocolError("生成代码修订的确认阶段禁止 --trusted-local，必须使用 --sandbox")
         state = self._verify_inputs()
         control_id = self.manifest["control_hypothesis_id"]
         pairs = [("control", control_id), ("candidate", selected["hypothesis_id"])]
@@ -2433,7 +3089,8 @@ class ResearchController:
                 "evaluation_trust": "separate_process_same_account",
                 "code_revisions": len(revisions),
                 "execution_gates": execution_gates,
-                "generated_code_execution": "sandbox_only"}
+                "generated_code_execution": "sandbox_only",
+                "sandbox_tier": sandbox.sandbox_tier()}
 
     def prepare_external_confirmation(self):
         """Freeze the selected revision and reserve the original family budget."""

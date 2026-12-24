@@ -698,6 +698,33 @@ class Experiment:
                 self._save(state, "autonomous_candidate_authorized", entry)
         return entry
 
+    def authorize_autonomous_candidate(self, config, *, max_dev_runs, study_id, policy_sha256):
+        """Register an evolved autonomous candidate without rewriting the frozen input manifest."""
+        if not isinstance(config, dict) or not config or len(canonical(config).encode()) > 16000:
+            raise ProtocolError("候选配置不合法")
+        if isinstance(max_dev_runs, bool) or not isinstance(max_dev_runs, int) or max_dev_runs < 1:
+            raise ProtocolError("max_dev_runs 必须是正整数")
+        if not isinstance(study_id, str) or not study_id.strip():
+            raise ProtocolError("study_id 必须是非空字符串")
+        if not isinstance(policy_sha256, str) or not policy_sha256.strip():
+            raise ProtocolError("policy_sha256 必须是非空字符串")
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            state = self.verify_inputs()
+            if state["phase"] != "searching":
+                raise ProtocolError("开发搜索已关闭")
+            key = digest(config)
+            registered = state.setdefault("authorized_candidates", {})
+            entry = {"config": config, "study_id": study_id, "policy_sha256": policy_sha256}
+            if key in registered and registered[key] != entry:
+                raise ProtocolError("相同候选的授权身份冲突")
+            new_budget = max(state.get("authorized_candidate_budget", 0), int(max_dev_runs))
+            if key not in registered or new_budget != state.get("authorized_candidate_budget", 0):
+                registered[key] = entry
+                state["authorized_candidate_budget"] = new_budget
+                self._save(state, "autonomous_candidate_authorized", entry)
+        return entry
+
     def register_run(self, config, split):
         """开始一次实验运行（原子事务），返回 (rid, state, prior)。
 

@@ -88,6 +88,22 @@ def execution_backend_name():
     return _RECEIPT_BACKEND_NAMES.get(backend.name, backend.name)
 
 
+def sandbox_tier(execution_backend=None):
+    """返回当前平台沙箱能力层级的诚实标识。"""
+    if execution_backend == "linux_bubblewrap_whitelist_v2":
+        return "linux_bubblewrap_strict_v2"
+    backend = selected_backend()
+    if backend is None:
+        return "unavailable"
+    if backend.name == "linux_bwrap":
+        return "linux_bubblewrap"
+    if backend.name == "win_lowil":
+        if backend.network_block_available():
+            return "windows_lowil_netblock"
+        return "windows_lowil_best_effort_network"
+    return backend.name
+
+
 def capability_notes():
     """当前后端的能力措辞（`popper experiment isolation` 用）；无后端时为空。"""
     backend = selected_backend()

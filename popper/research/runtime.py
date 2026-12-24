@@ -20,9 +20,11 @@ from contextlib import nullcontext
 import hashlib
 import inspect
 import math
+from pathlib import Path
 import threading
 
-from ..core import ProtocolError, digest
+from .. import sandbox
+from ..core import ProtocolError, digest, read_json
 from .diagnostics import project_diagnostics_context
 from .fulltext_context import (CLAIM_FIELDS as FULLTEXT_CLAIM_FIELDS,
                                FULLTEXT_KINDS, FulltextClaim,
@@ -35,8 +37,9 @@ from .literature_context import (CLAIM_FIELDS, LITERATURE_KINDS, LiteratureClaim
 from .memory_context import project_memory_context, record_action_memory
 from .multisource import summarize_multisource_for_context
 from .resume_context import probe_last_action, project_resume_context
-from .project_adapter import RegisteredProjectAdapter
-from .runtime_protocol import (ExecuteCandidate, ReviseHypothesis, StopPlanning,
+from .project_adapter import project_adapter_for
+from .runtime_facade import OPEN_PLANNING_PROTOCOL
+from .runtime_protocol import (EvolveHypothesis, ExecuteCandidate, ReviseHypothesis, StopPlanning,
                                _protocol_error, decision_instructions,
                                format_repair_feedback, parse_action, parse_assessment)
 from .scoop_context import (SCOOP_CLAIM_FIELDS, SCOOP_KINDS, ScoopClaim,
@@ -47,11 +50,12 @@ from .scoop_context import (SCOOP_CLAIM_FIELDS, SCOOP_KINDS, ScoopClaim,
 
 class ResearchRuntime:
     def __init__(self, controller, *, session_id='default', profile='evidence_driven',
-                 max_experiments=None, max_decisions=9):
+                 max_experiments=None, max_decisions=9,
+                 synthesis_reserve_steps: int | None = None):
         self.controller = controller
         self.store = controller.store
         self.study_id = controller.manifest['study_id']
-        self.adapter = RegisteredProjectAdapter(controller)
+        self.adapter = project_adapter_for(controller)
         self.adapter.require_execution_support()
         self.session_id = session_id
         if not isinstance(session_id, str) or not session_id.strip():
@@ -65,10 +69,28 @@ class ResearchRuntime:
                 or type(max_decisions) is not int or max_decisions < 1):
             raise ProtocolError('Runtime limits must fit the frozen project budget')
         self.max_decisions = max_decisions
-        binding = {'schema': 'research-runtime/v1', 'profile': profile,
-                   'manifest_sha256': digest(controller.manifest),
-                   'project_declaration_sha256': digest({'spec': self.adapter.spec, 'protocol': self.adapter.protocol}),
-                   'max_experiments': self.max_experiments, 'max_decisions': max_decisions}
+        is_open = controller.uses_open_planning() if hasattr(controller, 'uses_open_planning') else False
+        if synthesis_reserve_steps is None:
+            self.synthesis_reserve_steps = 1 if is_open else 0
+        else:
+            if type(synthesis_reserve_steps) is not int:
+                raise ProtocolError('synthesis_reserve_steps must be an integer')
+            self.synthesis_reserve_steps = max(0, synthesis_reserve_steps)
+        manifest_path = getattr(controller, 'manifest_path', None)
+        if manifest_path is not None and Path(manifest_path).is_file():
+            manifest_sha = digest(read_json(manifest_path))
+        else:
+            manifest_sha = digest(controller.manifest)
+        binding = {
+            'schema': OPEN_PLANNING_PROTOCOL if is_open else 'research-runtime/v1',
+            'profile': profile,
+            'manifest_sha256': manifest_sha,
+            'project_declaration_sha256': digest({'spec': self.adapter.spec, 'protocol': self.adapter.protocol}),
+            'max_experiments': self.max_experiments,
+            'max_decisions': max_decisions,
+        }
+        if is_open or self.synthesis_reserve_steps > 0:
+            binding['synthesis_reserve_steps'] = self.synthesis_reserve_steps
         old = self._record('session', 'binding')
         if old and old['body'] != binding:
             raise ProtocolError('Runtime session binding changed; cannot resume')
@@ -76,17 +98,35 @@ class ResearchRuntime:
             self._write('session', 'binding', binding)
 
     @classmethod
-    def preview_context(cls, controller, *, profile='evidence_driven'):
+    def preview_context(cls, controller, *, profile='evidence_driven',
+                        trusted_local=False, sandboxed=True):
         """Read the same context without opening a session or writing receipts."""
         if profile not in {'fixed_queue', 'generic_iteration', 'evidence_driven'}:
             raise ProtocolError('Unknown planning profile')
         runtime = object.__new__(cls)
         runtime.controller, runtime.store = controller, controller.store
         runtime.study_id, runtime.profile = controller.manifest['study_id'], profile
-        runtime.adapter = RegisteredProjectAdapter(controller)
+        runtime.adapter = project_adapter_for(controller)
         runtime.adapter.preflight()
         runtime.max_experiments = runtime.adapter.spec['budget']
-        return runtime.context()
+        is_open = controller.uses_open_planning() if hasattr(controller, 'uses_open_planning') else False
+        runtime.synthesis_reserve_steps = 1 if is_open else 0
+        return runtime._build_context(trusted_local=trusted_local, sandboxed=sandboxed)
+
+    def _build_context(self, *, trusted_local=False, sandboxed=True):
+        try:
+            sig = inspect.signature(self.context)
+        except (TypeError, ValueError):
+            return self.context()
+        params = sig.parameters
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return self.context(trusted_local=trusted_local, sandboxed=sandboxed)
+        kwargs = {}
+        if 'trusted_local' in params:
+            kwargs['trusted_local'] = trusted_local
+        if 'sandboxed' in params:
+            kwargs['sandboxed'] = sandboxed
+        return self.context(**kwargs)
 
     def _id(self, kind, key):
         return 'RT-' + digest({'study_id': self.study_id, 'session': self.session_id,
@@ -115,6 +155,8 @@ class ResearchRuntime:
         scope = self.adapter.primary_scope_id()
         result = []
         for observation in self.store.list('observation'):
+            if observation.get('study_id') not in {None, self.study_id}:
+                continue
             hid = observation['hypothesis_id']
             if hid not in self.controller.manifest['candidate_hypothesis_ids'] or observation['scope'] != scope:
                 continue
@@ -123,6 +165,55 @@ class ResearchRuntime:
             if hypothesis['version'] == observation['hypothesis_version'] and run['status'] == 'succeeded':
                 result.append({'hypothesis_id': hid, 'observation_id': observation['observation_id']})
         return result
+
+    def _dev_runs_consumed(self):
+        control_id = self.controller.manifest.get('control_hypothesis_id')
+        designs = {
+            d['design_id']: d
+            for d in (self.store.list('design') or [])
+            if d.get('study_id') in {None, self.study_id} and isinstance(d.get('design_id'), str)
+        }
+        control_design_ids = {
+            did for did, d in designs.items()
+            if d.get('hypothesis_id') == control_id
+        }
+        if control_id:
+            control_design_ids.add('D-' + control_id.removeprefix('H-'))
+        consumed = set()
+        valid_statuses = {
+            'queued', 'running', 'succeeded',
+            'implementation_failed', 'infrastructure_failed', 'cancelled',
+        }
+        for run in (self.store.list('run') or []):
+            if run.get('study_id') not in {None, self.study_id}:
+                continue
+            run_id = run.get('run_id', '')
+            if run_id.startswith('RUN-confirm-') or run_id.startswith('RUN-ext-'):
+                continue
+            if run.get('status') not in valid_statuses:
+                continue
+            did = run.get('design_id')
+            if not did or did in control_design_ids:
+                continue
+            design = designs.get(did)
+            if design and design.get('hypothesis_id') == control_id:
+                continue
+            consumed.add(did)
+        return consumed
+
+    def _is_open_planning(self):
+        return (
+            hasattr(self, 'controller')
+            and hasattr(self.controller, 'uses_open_planning')
+            and self.controller.uses_open_planning()
+        )
+
+    def _remaining_experiments(self, executions=None):
+        if self._is_open_planning():
+            return max(0, self.max_experiments - len(self._dev_runs_consumed()))
+        execs = executions if executions is not None else self.executions()
+        seen = {e['hypothesis_id'] for e in execs}
+        return max(0, self.max_experiments - len(seen))
 
     def _dev_split_active(self):
         getter = getattr(self.adapter, 'dev_split_policy', None)
@@ -163,13 +254,27 @@ class ResearchRuntime:
             return float((base_val - cand_val) / base_val)
         return float((cand_val - base_val) / abs(base_val))
 
-    def context(self):
+    def context(self, *, trusted_local=False, sandboxed=True):
         project = self.adapter.describe()
-        seen = {e['hypothesis_id'] for e in self.executions()}
+        executions_list = self.executions()
+        seen = {e['hypothesis_id'] for e in executions_list}
+        is_open = self._is_open_planning()
+        failed_designs = set()
+        if is_open:
+            failed_designs = {
+                r.get('design_id')
+                for r in (self.store.list('run') or [])
+                if r.get('study_id') in {None, self.study_id}
+                and r.get('status') in {'implementation_failed', 'infrastructure_failed', 'cancelled'}
+            }
         candidates = []
         for item in self.adapter.candidate_space():
             h = self.store.get('hypothesis', item['hypothesis_id'])
+            design_id = 'D-' + item['hypothesis_id'].removeprefix('H-') + (
+                f"-v{h['version']}" if h['version'] > 1 else ''
+            )
             candidates.append({**item, 'executed': item['hypothesis_id'] in seen,
+                               'failed_execution': design_id in failed_designs,
                                'mechanism': h['mechanism'], 'applicability': h['applicability'],
                                'predictions': h['predictions']})
         split_info = (
@@ -178,7 +283,7 @@ class ResearchRuntime:
             else (None, None)
         )
         dev_split_active = split_info[0] is not None
-        grouped_schemas = {'paired-unit-ci/v1', 'paired-unit-ci/v2', 'figs-grouped-ci/v1'}
+        grouped_schemas = {'paired-unit-ci/v1', 'paired-unit-ci/v2', 'open-unit-ci/v1', 'figs-grouped-ci/v1'}
         use_group_mean = (
             self.adapter.comparison_schema() in grouped_schemas
             if hasattr(self.adapter, 'comparison_schema')
@@ -293,7 +398,7 @@ class ResearchRuntime:
                                 'scope': o['scope'], 'evidence_refs': [o['observation_id']],
                                 'metric': o['unit'], 'value': o['value'], 'quality': 'descriptive_only'})
         roots = (self.controller.run_dir, self.controller.project)
-        remaining = max(0, self.max_experiments - len(seen))
+        remaining = self._remaining_experiments(executions_list)
         # preview_context() builds a partial runtime without a session binding.
         last_step, last_kind = (None, None)
         if getattr(self, 'session_id', None) is not None and hasattr(self, 'max_decisions'):
@@ -301,45 +406,123 @@ class ResearchRuntime:
                 self, max_probe=self.max_decisions)
         study = self.store.get('study', self.study_id)
         integrity = self.store.verify() if hasattr(self.store, 'verify') else {}
-        eligible_ids = [c['hypothesis_id'] for c in candidates if not c['executed']]
+        eligible_ids = [
+            c['hypothesis_id'] for c in candidates
+            if not c['executed'] and not c.get('failed_execution')
+        ]
         available_obs_refs = sorted({ref for item in raw for ref in item['evidence_refs']})
+        diagnostics_ctx = project_diagnostics_context(getattr(self.controller, 'run_dir', None))
+        diag_entries = diagnostics_ctx.get('entries') or []
+        available_diag_refs = [
+            e['diag_id'] for e in diag_entries
+            if isinstance(e, dict) and isinstance(e.get('diag_id'), str)
+        ]
+        if is_open:
+            diag_hids = {
+                e.get('hypothesis_id') for e in diag_entries
+                if isinstance(e, dict) and isinstance(e.get('hypothesis_id'), str)
+            }
+            eligible_parent_ids = [
+                c['hypothesis_id'] for c in candidates
+                if c['executed'] or c['hypothesis_id'] in diag_hids
+            ]
+            synth_policy = self.adapter.synthesis_policy_summary()
+            input_hashes = (self.controller.manifest.get('input_identity') or {}).get('input_hashes', {})
+            code_file_hashes = {
+                rel: input_hashes[rel]
+                for rel in synth_policy['allowed_code_files']
+                if rel in input_hashes
+            }
+            action_surface = {
+                'execute_candidate': {
+                    'allowed': remaining > 0 and bool(eligible_ids),
+                    'eligible_candidate_ids': eligible_ids,
+                    'required_fields': ['kind', 'candidate_id', 'rationale', 'evidence_refs'],
+                    'forbidden_fields': ['hypothesis_id', 'revision'],
+                },
+                'evolve_hypothesis': {
+                    'allowed': bool(
+                        remaining > 0
+                        and available_obs_refs
+                        and eligible_parent_ids
+                        and not trusted_local
+                        and sandboxed
+                    ),
+                    'blocked_reason': (
+                        'trusted_local_disallowed' if (trusted_local or not sandboxed)
+                        else 'experiment_limit' if remaining == 0
+                        else 'missing_dev_evidence' if not (available_obs_refs and eligible_parent_ids)
+                        else None
+                    ),
+                    'eligible_parent_hypothesis_ids': eligible_parent_ids,
+                    'available_evidence_refs': available_obs_refs,
+                    'available_diagnostic_refs': available_diag_refs,
+                    'allowed_code_files': synth_policy['allowed_code_files'],
+                    'file_hashes': code_file_hashes,
+                    'required_fields': [
+                        'kind', 'parent_hypothesis_id', 'mechanism', 'applicability',
+                        'predictions', 'code_edits', 'rationale', 'evidence_refs',
+                    ],
+                    'optional_fields': ['config_overrides', 'diagnostic_refs'],
+                    'forbidden_fields': ['candidate_id', 'hypothesis_id', '_revision_id'],
+                },
+                'revise_hypothesis': {
+                    'allowed': False,
+                    'blocked_reason': 'disabled_in_open_planning_use_evolve_hypothesis',
+                    'eligible_hypothesis_ids': [],
+                    'requires_nonempty_evidence_refs': True,
+                    'available_evidence_refs': available_obs_refs,
+                    'required_fields': [
+                        'kind', 'hypothesis_id', 'mechanism', 'applicability',
+                        'predictions', 'rationale', 'evidence_refs',
+                    ],
+                    'forbidden_fields': ['candidate_id'],
+                },
+                'stop_planning': {
+                    'allowed': True,
+                    'required_fields': ['kind', 'rationale', 'evidence_refs'],
+                    'forbidden_fields': ['candidate_id', 'hypothesis_id', 'revision'],
+                },
+            }
+        else:
+            action_surface = {
+                'execute_candidate': {
+                    'allowed': remaining > 0 and bool(eligible_ids),
+                    'eligible_candidate_ids': eligible_ids,
+                    'required_fields': ['kind', 'candidate_id', 'rationale', 'evidence_refs'],
+                    'forbidden_fields': ['hypothesis_id', 'revision'],
+                },
+                'revise_hypothesis': {
+                    'allowed': bool(eligible_ids) and bool(available_obs_refs),
+                    'eligible_hypothesis_ids': eligible_ids,
+                    'requires_nonempty_evidence_refs': True,
+                    'available_evidence_refs': available_obs_refs,
+                    'required_fields': [
+                        'kind', 'hypothesis_id', 'mechanism', 'applicability',
+                        'predictions', 'rationale', 'evidence_refs',
+                    ],
+                    'forbidden_fields': ['candidate_id'],
+                    'semantics': (
+                        'Appends a new hypothesis version for an unexecuted registered candidate '
+                        'based on prior dev OBS-* evidence.'
+                    ),
+                },
+                'stop_planning': {
+                    'allowed': True,
+                    'required_fields': ['kind', 'rationale', 'evidence_refs'],
+                    'forbidden_fields': ['candidate_id', 'hypothesis_id', 'revision'],
+                },
+            }
         result = {'project': project, 'objective': project['objective'],
                   'primary_scope_id': project['primary_scope_id'], 'scopes': project['scopes'],
                   'scope_mapping': project['scope_mapping'],
-                  'action_surface': {
-                      'execute_candidate': {
-                          'allowed': remaining > 0 and bool(eligible_ids),
-                          'eligible_candidate_ids': eligible_ids,
-                          'required_fields': ['kind', 'candidate_id', 'rationale', 'evidence_refs'],
-                          'forbidden_fields': ['hypothesis_id', 'revision'],
-                      },
-                      'revise_hypothesis': {
-                          'allowed': bool(eligible_ids) and bool(available_obs_refs),
-                          'eligible_hypothesis_ids': eligible_ids,
-                          'requires_nonempty_evidence_refs': True,
-                          'available_evidence_refs': available_obs_refs,
-                          'required_fields': [
-                              'kind', 'hypothesis_id', 'mechanism', 'applicability',
-                              'predictions', 'rationale', 'evidence_refs',
-                          ],
-                          'forbidden_fields': ['candidate_id'],
-                          'semantics': (
-                              'Appends a new hypothesis version for an unexecuted registered candidate '
-                              'based on prior dev OBS-* evidence.'
-                          ),
-                      },
-                      'stop_planning': {
-                          'allowed': True,
-                          'required_fields': ['kind', 'rationale', 'evidence_refs'],
-                          'forbidden_fields': ['candidate_id', 'hypothesis_id', 'revision'],
-                      },
-                  },
+                  'action_surface': action_surface,
                   'candidates': candidates, 'raw_evidence': raw,
                   'multisource': summarize_multisource_for_context(self.controller.project),
                   'literature': load_literature_hits(*roots),
                   'scoop': load_scoop_hits(*roots),
                   'fulltext': load_fulltext_excerpts(*roots),
-                  'diagnostics': project_diagnostics_context(getattr(self.controller, 'run_dir', None)),
+                  'diagnostics': diagnostics_ctx,
                   'memory': project_memory_context(self.controller.run_dir),
                   'resume': project_resume_context(
                       self.controller.run_dir,
@@ -349,6 +532,11 @@ class ResearchRuntime:
                       last_action_kind=last_kind,
                       remaining_experiments=remaining),
                   'remaining_experiments': remaining}
+        if is_open:
+            result['planning_protocol'] = OPEN_PLANNING_PROTOCOL
+            result['sandbox_tier'] = sandbox.sandbox_tier()
+            result['synthesis_policy'] = synth_policy
+            result['multiplicity'] = self.adapter.multiplicity_summary()
         if self.profile == 'evidence_driven':
             result['structured_judgments'] = structured
         return result
@@ -366,6 +554,13 @@ class ResearchRuntime:
 
     def _parse_proposal_action(self, raw, context):
         """Accept a computational action, or a literature/scoop/fulltext claim that cites stored hits."""
+        is_open = isinstance(context, dict) and (
+            context.get('planning_protocol') == OPEN_PLANNING_PROTOCOL
+            or (
+                isinstance(context.get('action_surface'), dict)
+                and 'evolve_hypothesis' in context['action_surface']
+            )
+        )
         fulltext_claimed = claimed_fulltext_ids(raw)
         if fulltext_claimed is not None:
             known = citable_fulltext_ids(context)
@@ -399,7 +594,7 @@ class ResearchRuntime:
                 return scoop_claim_from(raw, scoop_claimed)
             raw = {key: value for key, value in raw.items()
                    if key not in SCOOP_CLAIM_FIELDS and key not in CLAIM_FIELDS}
-            return parse_action(raw)
+            return parse_action(raw, allow_evolve=is_open)
         claimed = claimed_literature_ids(raw)
         if claimed is not None:
             known = {item.get('id') for item in context.get('literature') or []
@@ -419,7 +614,7 @@ class ResearchRuntime:
             raw = {key: value for key, value in raw.items() if key not in CLAIM_FIELDS}
         if isinstance(raw, dict) and fulltext_claimed is not None:
             raw = {key: value for key, value in raw.items() if key not in FULLTEXT_CLAIM_FIELDS}
-        return parse_action(raw)
+        return parse_action(raw, allow_evolve=is_open)
 
     def _validate_action(self, action, context):
         if isinstance(action, FulltextClaim):
@@ -458,8 +653,81 @@ class ResearchRuntime:
         candidates = {item['hypothesis_id']: item for item in context['candidates']}
         if isinstance(action, StopPlanning):
             return
+        is_open = isinstance(context, dict) and (
+            context.get('planning_protocol') == OPEN_PLANNING_PROTOCOL
+            or (
+                isinstance(context.get('action_surface'), dict)
+                and 'evolve_hypothesis' in context['action_surface']
+            )
+        )
+        if isinstance(action, EvolveHypothesis):
+            if not is_open:
+                self._reject('evolve_hypothesis requires research-runtime/v3',
+                             'action.kind', 'evolve_not_supported')
+            if context['remaining_experiments'] == 0:
+                self._reject('Frozen experiment limit reached', 'action', 'experiment_limit')
+            if not action.evidence_refs:
+                self._reject('Evolution must cite independently verified dev OBS-* evidence',
+                             'action.evidence_refs', 'evidence_required')
+            diag_entries = (context.get('diagnostics') or {}).get('entries') or []
+            known_diags = {
+                e['diag_id'] for e in diag_entries
+                if isinstance(e, dict) and isinstance(e.get('diag_id'), str)
+            }
+            parent_hid = action.parent_hypothesis_id
+            parent_cand = candidates.get(parent_hid)
+            parent_has_diag = any(
+                isinstance(e, dict) and e.get('hypothesis_id') == parent_hid
+                for e in diag_entries
+            )
+            if not parent_cand or not (parent_cand.get('executed') or parent_has_diag):
+                self._reject(
+                    'Evolution requires an executed or diagnosed non-control parent hypothesis',
+                    'action.parent_hypothesis_id',
+                    'unexecuted_parent_hypothesis',
+                )
+            if not set(action.diagnostic_refs) <= known_diags:
+                self._reject(
+                    'Proposal references unknown diagnostic artifact',
+                    'action.diagnostic_refs',
+                    'unknown_diagnostic',
+                )
+            parent_judgments = [
+                j for j in (context.get('structured_judgments') or [])
+                if isinstance(j, dict) and j.get('hypothesis_id') == parent_hid
+            ]
+            parent_failed = bool(parent_cand.get('failed_execution')) or any(
+                j.get('new_judgment') in {'refuted', 'inconclusive'}
+                for j in parent_judgments
+            )
+            store = getattr(self, 'store', None)
+            if not parent_failed and store is not None:
+                parent_hyp = store.get('hypothesis', parent_hid)
+                if parent_hyp and parent_hyp.get('status') in {
+                    'inconclusive', 'contradicted_in_scope'
+                }:
+                    parent_failed = True
+            if (parent_has_diag or parent_failed) and not action.diagnostic_refs:
+                self._reject(
+                    'Evolution from a diagnosed or failed/inconclusive hypothesis must cite diagnostic_refs',
+                    'action.diagnostic_refs',
+                    'diagnostic_ref_required',
+                )
+            controller = getattr(self, 'controller', None)
+            adapter = getattr(self, 'adapter', None)
+            if controller is not None and hasattr(controller, 'resolve_open_evolution'):
+                controller.resolve_open_evolution(action)
+            elif adapter is not None and hasattr(adapter, 'validate_evolution_proposal'):
+                adapter.validate_evolution_proposal(action, parent_files={}, parent_config={})
+            return
+        if isinstance(action, ReviseHypothesis) and is_open:
+            self._reject(
+                'revise_hypothesis is disabled in research-runtime/v3; use evolve_hypothesis',
+                'action.kind',
+                'revise_disabled_in_v3',
+            )
         hid = action.candidate_id if isinstance(action, ExecuteCandidate) else action.hypothesis_id
-        if hid not in candidates or candidates[hid]['executed']:
+        if hid not in candidates or candidates[hid]['executed'] or candidates[hid].get('failed_execution'):
             path = 'action.candidate_id' if isinstance(action, ExecuteCandidate) else 'action.hypothesis_id'
             self._reject('Action requires an unexecuted registered candidate',
                          path, 'unexecuted_registered_candidate')
@@ -500,7 +768,11 @@ class ResearchRuntime:
             raise ProtocolError('Unknown planner terminal status')
         if not self.records('planner_closed'):
             with self.store.transaction():
-                finalist = self.adapter.select_finalist(self.executions())
+                executions = self.executions()
+                finalist = self.adapter.select_finalist(executions)
+                multiplicity_audit = None
+                if hasattr(self.adapter, 'compute_multiplicity_audit'):
+                    multiplicity_audit = self.adapter.compute_multiplicity_audit(executions)
                 if finalist:
                     # This immutable receipt is registered in the immediately
                     # following event. Its version must refer to the committed
@@ -509,8 +781,10 @@ class ResearchRuntime:
                     receipt['state_version'] += 1
                     receipt['receipt_sha256'] = digest({k: v for k, v in receipt.items()
                                                         if k != 'receipt_sha256'})
-                self._write('planner_closed', 'terminal',
-                            {'status': status, 'reason': reason, 'finalist': finalist})
+                body = {'status': status, 'reason': reason, 'finalist': finalist}
+                if multiplicity_audit is not None:
+                    body['multiplicity_audit'] = multiplicity_audit
+                self._write('planner_closed', 'terminal', body)
         return self.result()
 
     def apply_proposal(self, payload, *, step, trusted_local=False, sandboxed=False, should_cancel=None):
@@ -527,43 +801,120 @@ class ResearchRuntime:
             raise ProtocolError('Planning channel is closed')
         if not isinstance(payload, dict) or set(payload) - {'action', 'assessment'} or 'action' not in payload:
             raise ProtocolError('Decision envelope requires action and optional assessment')
-        context = self.context()
+        context = self._build_context(trusted_local=trusted_local, sandboxed=sandboxed)
         received = self._record('response_received', step)
         action = self._parse_proposal_action(payload['action'], context)
         if received and received['body']['payload_sha256'] != digest(payload):
             raise ProtocolError('Decision identity reused with another payload')
+        if isinstance(action, EvolveHypothesis) and (trusted_local or not sandboxed):
+            raise ProtocolError('模型生成代码修订禁止使用 --trusted-local，必须在沙箱中执行')
+
         recovered = None
-        if received and isinstance(action, ExecuteCandidate):
-            if self.store.get('hypothesis', action.candidate_id)['version'] != received['body']['hypothesis_version']:
-                raise ProtocolError('Accepted action hypothesis version changed')
-        if received and isinstance(action, ExecuteCandidate):
-            recovered = next((e for e in self.executions() if e['hypothesis_id'] == action.candidate_id), None)
-        if not recovered:
-            if received and isinstance(action, ReviseHypothesis):
-                current = self.store.get('hypothesis', action.hypothesis_id)
-                recovered = (current['version'] == received['body']['hypothesis_version'] + 1
-                    and current['mechanism'] == action.mechanism
-                    and current['applicability'] == action.applicability
-                    and current['predictions'] == action.predictions)
+        evo_child_hid = None
+        evo_terminal_failed = None
+        evo_has_obs = False
+        if isinstance(action, EvolveHypothesis):
+            if received and isinstance(received['body'].get('child_hypothesis_id'), str):
+                evo_child_hid = received['body']['child_hypothesis_id']
+            else:
+                evo_child_hid = self.controller.resolve_open_evolution(action)['child_hypothesis_id']
+            if received:
+                parent_hyp = self.store.get('hypothesis', action.parent_hypothesis_id)
+                if parent_hyp and parent_hyp['version'] != received['body']['hypothesis_version']:
+                    raise ProtocolError('Accepted action hypothesis version changed')
+                evo_design_id = 'D-' + evo_child_hid.removeprefix('H-')
+                evo_has_obs = self.controller._observation_for_design(evo_design_id, 'dev') is not None
+                evo_runs = [r for r in self.store.list('run') if r.get('design_id') == evo_design_id]
+                evo_terminal_failed = next(
+                    (
+                        r for r in reversed(evo_runs)
+                        if r.get('status') in {
+                            'implementation_failed', 'infrastructure_failed', 'cancelled'
+                        }
+                    ),
+                    None,
+                )
+                evo_partial = (
+                    self.store.get('hypothesis', evo_child_hid) is not None
+                    and self.store.get('design', evo_design_id) is not None
+                )
+                recovered = bool(evo_has_obs or evo_terminal_failed is not None or evo_partial)
             if not recovered:
                 self._validate_action(action, context)
+        else:
+            if received and isinstance(action, ExecuteCandidate):
+                if self.store.get('hypothesis', action.candidate_id)['version'] != received['body']['hypothesis_version']:
+                    raise ProtocolError('Accepted action hypothesis version changed')
+            if received and isinstance(action, ExecuteCandidate):
+                recovered = next((e for e in self.executions() if e['hypothesis_id'] == action.candidate_id), None)
+            if not recovered:
+                if received and isinstance(action, ReviseHypothesis):
+                    current = self.store.get('hypothesis', action.hypothesis_id)
+                    recovered = (current['version'] == received['body']['hypothesis_version'] + 1
+                        and current['mechanism'] == action.mechanism
+                        and current['applicability'] == action.applicability
+                        and current['predictions'] == action.predictions)
+                if not recovered:
+                    self._validate_action(action, context)
+
         if not received:
             started = self._record('request_started', step)
             if started and started['body']['context_sha256'] != digest(context):
                 raise ProtocolError('Research context changed while awaiting proposal')
-            hid = (action.candidate_id if isinstance(action, ExecuteCandidate)
-                   else action.hypothesis_id if isinstance(action, ReviseHypothesis) else None)
-            body = {'payload': payload, 'payload_sha256': digest(payload),
-                    'hypothesis_version': self.store.get('hypothesis', hid)['version'] if hid else None}
+            if isinstance(action, EvolveHypothesis):
+                body = {
+                    'payload': payload,
+                    'payload_sha256': digest(payload),
+                    'hypothesis_version': self.store.get('hypothesis', action.parent_hypothesis_id)['version'],
+                    'parent_hypothesis_id': action.parent_hypothesis_id,
+                    'child_hypothesis_id': evo_child_hid,
+                }
+            else:
+                hid = (action.candidate_id if isinstance(action, ExecuteCandidate)
+                       else action.hypothesis_id if isinstance(action, ReviseHypothesis) else None)
+                body = {'payload': payload, 'payload_sha256': digest(payload),
+                        'hypothesis_version': self.store.get('hypothesis', hid)['version'] if hid else None}
             self._write('response_received', step, body)
+
         recorded_assessment = self._record('agent_assessment', step)
         assessment = (recorded_assessment['body'] if recorded_assessment else
                       None if self._record('assessment_rejected', step) else
                       self._assessment(payload.get('assessment'), context, step))
         if should_cancel and should_cancel():
             raise ProtocolError('Planning action cancelled before execution')
+
         executed = None
-        if recovered and isinstance(action, ExecuteCandidate):
+        extra_result_fields = {}
+        if isinstance(action, EvolveHypothesis):
+            from .controller import RevisionExecutionError
+
+            if evo_terminal_failed is not None and not evo_has_obs:
+                extra_result_fields = {
+                    'child_hypothesis_id': evo_child_hid,
+                    'revision_id': evo_terminal_failed.get('revision_id'),
+                    'execution_status': evo_terminal_failed.get('status'),
+                    'error_type': 'RecoveredTerminalFailure',
+                }
+            else:
+                try:
+                    executed = self.controller.evolve_open_hypothesis(
+                        action,
+                        expected_version=self.store.get('study', self.study_id)['state_version'],
+                        sandboxed=True,
+                        should_cancel=should_cancel,
+                    )
+                    extra_result_fields = {
+                        'child_hypothesis_id': executed['hypothesis_id'],
+                        'revision_id': executed['revision_id'],
+                    }
+                except RevisionExecutionError as err:
+                    extra_result_fields = {
+                        'child_hypothesis_id': evo_child_hid,
+                        'revision_id': err.revision_id,
+                        'execution_status': err.status,
+                        'error_type': err.error_type,
+                    }
+        elif recovered and isinstance(action, ExecuteCandidate):
             # A saved observation proves execution, not completion of every
             # independent comparison. The public cached path fills missing
             # judgments without rerunning or charging the experiment again.
@@ -581,8 +932,12 @@ class ResearchRuntime:
                 mechanism=action.mechanism, applicability=action.applicability,
                 predictions=action.predictions, evidence_refs=action.evidence_refs,
                 expected_version=self.store.get('study', self.study_id)['state_version'])
-        result = {'action': action.model_dump(), 'assessment': assessment,
-                  'observation_id': executed['observation']['observation_id'] if executed else None}
+        result = {
+            'action': action.model_dump(),
+            'assessment': assessment,
+            'observation_id': executed['observation']['observation_id'] if executed else None,
+            **extra_result_fields,
+        }
         self._write('action_completed', step, result)
         self._persist_action_memory(result, step)
         if isinstance(action, StopPlanning):
@@ -599,7 +954,12 @@ class ResearchRuntime:
             rejection = 'assessment rejected: not bound to verified evidence'
         judgments = None
         observation_id = body.get('observation_id')
-        hid = action.get('candidate_id') or action.get('hypothesis_id')
+        hid = (
+            action.get('candidate_id')
+            or action.get('hypothesis_id')
+            or body.get('child_hypothesis_id')
+            or action.get('parent_hypothesis_id')
+        )
         if observation_id and hid and not self._dev_split_active():
             judgments = [
                 j for j in self.store.list('judgment')
@@ -618,18 +978,22 @@ class ResearchRuntime:
             return self.result()
         self.controller.prepare_registered_baseline(trusted_local=trusted_local,
             sandboxed=sandboxed, should_cancel=should_cancel)
+        synthesis_turns_used = 0
         for step in range(self.max_decisions):
             if self._record('action_completed', step):
                 continue
             if should_cancel and should_cancel():
                 return self.close_planner('cancelled', 'cancelled')
-            context = self.context()
+            context = self._build_context(trusted_local=trusted_local, sandboxed=sandboxed)
             started = self._record('request_started', step)
             received = self._record('response_received', step)
-            if context['remaining_experiments'] == 0 and received is None:
-                return self.close_planner('stopped', 'experiment_limit')
             if started and not received:
                 return self.close_planner('recovery_blocked', 'request_started_without_durable_response')
+            if context['remaining_experiments'] == 0 and received is None:
+                if synthesis_turns_used < self.synthesis_reserve_steps and client is not None:
+                    synthesis_turns_used += 1
+                else:
+                    return self.close_planner('stopped', 'experiment_limit')
             try:
                 if received is None and fulltext_request_blocked(
                         context.get('fulltext'), require_fulltext=require_fulltext,
@@ -677,6 +1041,11 @@ class ResearchRuntime:
                         with operation:
                             prompt = (planning_prompt if isinstance(planning_prompt, str)
                                       and planning_prompt.strip() else decision_instructions())
+                            allowed_kinds = (
+                                {'execute_candidate', 'evolve_hypothesis', 'stop_planning'}
+                                if context.get('planning_protocol') == OPEN_PLANNING_PROTOCOL
+                                else {'execute_candidate', 'revise_hypothesis', 'stop_planning'}
+                            )
                             for repair in range(2):
                                 attempt_index = repair + 1
                                 request = context if repair == 0 else {'context': context, 'validation_errors': feedback}
@@ -691,8 +1060,7 @@ class ResearchRuntime:
                                 raw_kind = raw_action.get('kind') if isinstance(raw_action, dict) else None
                                 action_kind = (
                                     raw_kind
-                                    if isinstance(raw_kind, str)
-                                    and raw_kind in {'execute_candidate', 'revise_hypothesis', 'stop_planning'}
+                                    if isinstance(raw_kind, str) and raw_kind in allowed_kinds
                                     else None
                                 )
                                 received_id = digest({
@@ -763,8 +1131,13 @@ class ResearchRuntime:
                     sandboxed=sandboxed, should_cancel=should_cancel)
                 if self.records('planner_closed'):
                     return self.result()
-                if len({e['hypothesis_id'] for e in self.executions()}) >= self.max_experiments:
-                    return self.close_planner('stopped', 'experiment_limit')
+                if self._remaining_experiments() == 0:
+                    if (
+                        synthesis_turns_used >= self.synthesis_reserve_steps
+                        or client is None
+                        or step + 1 >= self.max_decisions
+                    ):
+                        return self.close_planner('stopped', 'experiment_limit')
             except Exception as error:
                 details = getattr(error, 'details', None) or []
                 if any(isinstance(item, dict) and item.get('rule') == 'no_fulltext_hits'
@@ -810,14 +1183,35 @@ class ResearchRuntime:
                     raise ProtocolError('Frozen planner evidence identity changed')
             finalist = frozen
         assessments = [r['body'] for r in self.records('agent_assessment')]
-        return {'schema': 'research-runtime-result/v1', 'session_id': self.session_id,
-                'planner': planner,
-                'development': {'status': ('completed' if planner['status'] == 'stopped' else 'partial')
-                                if executions else 'not_completed', 'executions': executions},
-                'finalist': finalist, 'agent_assessments': assessments,
-                'assessment_rejections': len(self.records('assessment_rejected')),
-                'scientific_judgments': self.store.list('judgment'),
-                'integrity': self.store.verify()}
+        out = {
+            'schema': 'research-runtime-result/v1',
+            'session_id': self.session_id,
+            'planner': planner,
+            'development': {
+                'status': ('completed' if planner['status'] == 'stopped' else 'partial')
+                if executions else 'not_completed',
+                'executions': executions,
+            },
+            'finalist': finalist,
+            'agent_assessments': assessments,
+            'assessment_rejections': len(self.records('assessment_rejected')),
+            'scientific_judgments': self.store.list('judgment'),
+            'integrity': self.store.verify(),
+        }
+        multiplicity_audit = None
+        if final and 'multiplicity_audit' in final[-1]['body']:
+            multiplicity_audit = final[-1]['body']['multiplicity_audit']
+        elif (
+            finalist
+            and isinstance(finalist.get('selection_receipt'), dict)
+            and 'multiplicity_audit' in finalist['selection_receipt']
+        ):
+            multiplicity_audit = finalist['selection_receipt']['multiplicity_audit']
+        elif hasattr(self.adapter, 'compute_multiplicity_audit'):
+            multiplicity_audit = self.adapter.compute_multiplicity_audit(executions)
+        if multiplicity_audit is not None:
+            out['multiplicity_audit'] = multiplicity_audit
+        return out
 
 
 class _CallbackCancellation:

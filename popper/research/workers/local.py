@@ -1,6 +1,7 @@
 """只执行不可变 CodeRevision 的本地受限 worker。"""
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
@@ -335,13 +336,17 @@ class LocalWorker:
                 if self.executor:
                     self.executor(command, workspace, env, stdout, stderr, spec)
                 else:
-                    sandbox.launch(
-                        command, cwd=str(workspace), env=env, stdout=stdout, stderr=stderr,
-                        timeout_seconds=spec.timeout_seconds, mem_limit_mb=spec.mem_limit_mb,
-                        cpu_time_seconds=spec.cpu_time_seconds,
-                        max_processes=spec.max_processes, sandboxed=spec.sandboxed,
-                        on_spawn=lambda proc: write_json(job_dir / "sandbox.pid",
-                                                         {"pid": proc.pid}))
+                    seal_ctx = (sandbox.sealed_reads(spec.sealed_reads)
+                                if spec.sandboxed and spec.sealed_reads and os.name != "nt"
+                                else contextlib.nullcontext())
+                    with seal_ctx:
+                        sandbox.launch(
+                            command, cwd=str(workspace), env=env, stdout=stdout, stderr=stderr,
+                            timeout_seconds=spec.timeout_seconds, mem_limit_mb=spec.mem_limit_mb,
+                            cpu_time_seconds=spec.cpu_time_seconds,
+                            max_processes=spec.max_processes, sandboxed=spec.sandboxed,
+                            on_spawn=lambda proc: write_json(job_dir / "sandbox.pid",
+                                                             {"pid": proc.pid}))
             missing = [name for name in spec.outputs if not (workspace / name).is_file()]
             if missing:
                 raise ProtocolError(f"Job 缺少声明输出: {missing}")

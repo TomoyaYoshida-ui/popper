@@ -100,7 +100,9 @@ class RevisionStore:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def create(self, project, hypothesis_id, design_id, edits, actor,
-               parent_revision_id=None, expected_source_control=None, node_kind=None):
+               parent_revision_id=None, expected_source_control=None, node_kind=None,
+               *, require_substantive_change: bool = False,
+               allow_cross_hypothesis_parent: bool = False):
         project = Path(project).resolve()
         if not hypothesis_id or not design_id or not actor:
             raise ProtocolError("revision 必须绑定 hypothesis/design/actor")
@@ -121,7 +123,10 @@ class RevisionStore:
             source_files = {}
             if parent_revision_id:
                 parent = self.verify(parent_revision_id)
-                if (parent["identity"]["hypothesis_id"] != hypothesis_id
+                if allow_cross_hypothesis_parent:
+                    if parent["identity"].get("source_input_hashes") != state["input_hashes"]:
+                        raise ProtocolError("父 revision 必须属于同一项目输入")
+                elif (parent["identity"]["hypothesis_id"] != hypothesis_id
                         or parent["identity"]["design_id"] != design_id):
                     raise ProtocolError("父 revision 必须属于同一 hypothesis/design")
                 parent_code = self.root / parent_revision_id / "code"
@@ -165,6 +170,16 @@ class RevisionStore:
                 name: changed_statement_lines(
                     (project / name).read_text(encoding="utf-8") if name in registered else "", content)
                 for name, content in resulting.items()}
+            if require_substantive_change:
+                has_baseline_change = sum(len(lines) for lines in execution_changes.values()) > 0
+                has_parent_change = (not parent_revision_id) or any(
+                    len(changed_statement_lines(
+                        source_files.get(edit.path, {}).get("content", ""), edit.replacement)) > 0
+                    for edit in edits)
+                if not (has_baseline_change and has_parent_change):
+                    error = ProtocolError("CodeRevision 必须包含至少一行可执行语句改动 (changed_statement_lines > 0)")
+                    error.details = [{"path": "action.code_edits", "rule": "empty_code_change"}]
+                    raise error
             source_control = (parent["identity"].get(
                 "source_control", {"kind": "unversioned"})
                 if parent_revision_id else source_control_provenance(project, registered))

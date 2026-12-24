@@ -138,6 +138,36 @@ def _compute_study_outcome(
     return "partial"
 
 
+def _extract_multiplicity_audit_from_records(
+    runtime_records: list[dict[str, Any]],
+    decisions: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    for rec in reversed(runtime_records):
+        if rec.get("record_kind") != "planner_closed":
+            continue
+        body = rec.get("body")
+        if not isinstance(body, dict):
+            continue
+        audit = body.get("multiplicity_audit")
+        if isinstance(audit, dict):
+            return audit
+        finalist = body.get("finalist")
+        if isinstance(finalist, dict):
+            receipt = finalist.get("selection_receipt")
+            if isinstance(receipt, dict) and isinstance(receipt.get("multiplicity_audit"), dict):
+                return receipt["multiplicity_audit"]
+    for dec in reversed(decisions):
+        if dec.get("actor") != "registered_confirmation_controller":
+            continue
+        try:
+            rationale = json.loads(dec.get("rationale", ""))
+        except (TypeError, ValueError):
+            continue
+        if isinstance(rationale, dict) and isinstance(rationale.get("multiplicity_audit"), dict):
+            return rationale["multiplicity_audit"]
+    return None
+
+
 def _compute_planner_audit(runtime_records: list[dict[str, Any]]) -> dict[str, Any]:
     by_kind: dict[str, int] = {}
     for rec in runtime_records:
@@ -425,6 +455,7 @@ def compile_proof_bundle(
         runs = [r for r in store.list_with_ids("run") if r.get("study_id") == study_id]
         observations = [o for o in store.list_with_ids("observation") if o.get("study_id") == study_id]
         claims = [c for c in store.list_with_ids("claim") if c.get("study_id") == study_id]
+        decisions = [d for d in store.list_with_ids("decision") if d.get("study_id") == study_id]
         judgments = [j for j in store.list_with_ids("judgment") if j.get("study_id") == study_id]
         runtime_records = [r for r in store.list_with_ids("runtime_record") if r.get("study_id") == study_id]
         dataset_events = [
@@ -743,6 +774,16 @@ def compile_proof_bundle(
                         "manuscript_sha256": digest(ms_data),
                         **gate,
                     },
+                )
+
+            multiplicity_audit = _extract_multiplicity_audit_from_records(runtime_records, decisions)
+            if multiplicity_audit is not None:
+                forbidden = _contains_forbidden_keys(multiplicity_audit)
+                if forbidden is not None:
+                    raise ProtocolError(f"multiplicity-audit.json 包含禁止导出字段: {forbidden}")
+                file_hashes["claims/multiplicity-audit.json"] = add_json_member(
+                    "claims/multiplicity-audit.json",
+                    multiplicity_audit,
                 )
 
             # 7. Root manifest & optional signature
@@ -1472,7 +1513,7 @@ def verify_proof_bundle(
             for json_member in sorted(entries):
                 if (
                     json_member.startswith(("intake/", "evaluations/", "comparisons/", "external-confirmation/"))
-                    or json_member == "claims/compiled-claims.json"
+                    or json_member in {"claims/compiled-claims.json", "claims/multiplicity-audit.json"}
                 ) and json_member.endswith(".json"):
                     parsed_obj = json.loads(entries[json_member].decode("utf-8"))
                     forbidden_key = _contains_forbidden_keys(parsed_obj)
@@ -1839,6 +1880,31 @@ def verify_proof_bundle(
                 if not isinstance(manuscript_gate, dict) or type(manuscript_gate.get("passed")) is not bool:
                     raise ProtocolError("claims/manuscript-gate.json 格式不合法")
 
+            expected_mult = _extract_multiplicity_audit_from_records(
+                runtime_records, by_kind.get("decision", [])
+            )
+            multiplicity_audit = None
+            if "claims/multiplicity-audit.json" in entries:
+                multiplicity_audit = json.loads(entries["claims/multiplicity-audit.json"].decode("utf-8"))
+                if (
+                    not isinstance(multiplicity_audit, dict)
+                    or multiplicity_audit.get("schema") != "multiplicity-audit/v1"
+                    or type(multiplicity_audit.get("abstained")) is not bool
+                    or type(multiplicity_audit.get("M")) is not int
+                    or multiplicity_audit["M"] < 1
+                    or type(multiplicity_audit.get("tau_0")) not in (int, float)
+                    or not math.isfinite(multiplicity_audit["tau_0"])
+                    or type(multiplicity_audit.get("penalty_c")) not in (int, float)
+                    or not math.isfinite(multiplicity_audit["penalty_c"])
+                    or type(multiplicity_audit.get("tau_eff")) not in (int, float)
+                    or not math.isfinite(multiplicity_audit["tau_eff"])
+                ):
+                    raise ProtocolError("claims/multiplicity-audit.json 格式不合法")
+                if expected_mult is not None and multiplicity_audit != expected_mult:
+                    raise ProtocolError("claims/multiplicity-audit.json 与 research.sqlite 记录不一致")
+            elif expected_mult is not None:
+                raise ProtocolError("Proof Bundle 缺少 claims/multiplicity-audit.json")
+
             result: dict[str, Any] = {
                 "ok": True,
                 "reason": "Proof Bundle 离线验证通过",
@@ -1862,6 +1928,8 @@ def verify_proof_bundle(
                 result["signature"] = sig_info
             if manuscript_gate is not None:
                 result["manuscript_gate"] = manuscript_gate
+            if multiplicity_audit is not None:
+                result["multiplicity_audit"] = multiplicity_audit
             return result
     except (
         ProtocolError,

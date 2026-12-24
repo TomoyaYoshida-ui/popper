@@ -1194,12 +1194,14 @@ def main(argv=None):
                 elif args.research_command == "run":
                     model_requests = None
                     planning_client = None
-                    if research_controller.uses_registered_planning() and args.model:
+                    is_open_planning = research_controller.uses_open_planning()
+                    if (research_controller.uses_registered_planning() or is_open_planning) and args.model:
                         from .model_budget import ModelRequestBudget
                         from .transport.pydantic_planner import PydanticPlannerClient
+                        budget_scope = 'open-run' if is_open_planning else 'registered-run'
                         model_requests = ModelRequestBudget(args.run_dir / 'planning-model-requests.sqlite',
                             global_tokens=args.max_model_tokens, global_calls=args.max_model_calls,
-                            scope='registered-run', scope_tokens=args.max_model_tokens,
+                            scope=budget_scope, scope_tokens=args.max_model_tokens,
                             scope_calls=args.max_model_calls, unknown_usage_policy='reserve')
                         planning_client = PydanticPlannerClient(args.base_url, args.model,
                             diagnostics_dir=args.run_dir / 'model-diagnostics', request_budget=model_requests)

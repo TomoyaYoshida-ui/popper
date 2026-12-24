@@ -1336,7 +1336,8 @@ class ResearchService(HostService):
                 if self.mode == 'experiment':
                     spec = self.dependencies.read_json(self.project / 'experiment.json')
                     protocol = spec.get('metadata', {}).get('planning_protocol')
-                    if protocol not in {None, 'research-runtime/v1'}:
+                    from ..research.runtime_facade import REGISTERED_PLANNING_PROTOCOLS
+                    if protocol is not None and protocol not in REGISTERED_PLANNING_PROTOCOLS:
                         raise ProtocolError('未支持的研究规划协议，不能退回旧执行通道')
                     if protocol and action in {'search', 'freeze', 'confirm'}:
                         from ..research.controller import ResearchController

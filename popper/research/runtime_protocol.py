@@ -66,6 +66,56 @@ class ReviseHypothesis(RuntimeProposal):
     evidence_refs: EvidenceRefs = Field(description="References justifying the revision proposal.")
 
 
+class CodeEditProposal(RuntimeProposal):
+    """Proposed replacement source for a single allowed Python file."""
+
+    path: NonBlankText = Field(
+        description="Relative Python file path within the allowed code files."
+    )
+    replacement: NonBlankText = Field(
+        description="Complete replacement Python source code for this file."
+    )
+    original_sha256: NonBlankText | None = Field(
+        default=None,
+        description="Optional SHA-256 hex digest of the parent file being modified.",
+    )
+
+
+class EvolveHypothesis(RuntimeProposal):
+    """Propose an evolved hypothesis with substantive Python code edits."""
+
+    kind: Literal["evolve_hypothesis"]
+    parent_hypothesis_id: NonBlankText = Field(
+        description="Existing non-control hypothesis ID with dev evidence to evolve from."
+    )
+    mechanism: NonBlankText = Field(
+        description="Proposed explanatory mechanism for the evolved hypothesis."
+    )
+    applicability: NonBlankText = Field(
+        description="Proposed applicability expressed using registered scope semantics."
+    )
+    predictions: Annotated[list[NonBlankText], Field(min_length=1)] = Field(
+        description="Nonempty proposed predictions for the evolved hypothesis."
+    )
+    code_edits: Annotated[list[CodeEditProposal], Field(min_length=1)] = Field(
+        description="Nonempty Python code edits with changed_statement_lines > 0."
+    )
+    config_overrides: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional non-empty JSON dict of allowed config overrides relative to parent.",
+    )
+    rationale: NonBlankText = Field(
+        description="Reason for proposing this hypothesis evolution."
+    )
+    evidence_refs: Annotated[list[NonBlankText], Field(min_length=1)] = Field(
+        description="Nonempty references to verified dev OBS-* evidence."
+    )
+    diagnostic_refs: list[NonBlankText] = Field(
+        default_factory=list,
+        description="DIAG-* diagnostic references (mandatory when parent has DIAG-* or failure/refuted state).",
+    )
+
+
 class StopPlanning(RuntimeProposal):
     """Stop proposing experiments; deterministic rules select any final candidate."""
 
@@ -76,6 +126,10 @@ class StopPlanning(RuntimeProposal):
 
 RuntimeAction = Annotated[
     ExecuteCandidate | ReviseHypothesis | StopPlanning,
+    Field(discriminator="kind"),
+]
+OpenRuntimeAction = Annotated[
+    ExecuteCandidate | EvolveHypothesis | ReviseHypothesis | StopPlanning,
     Field(discriminator="kind"),
 ]
 
@@ -127,6 +181,16 @@ class ReviseHypothesisEnvelope(RuntimeProposal):
     )
 
 
+class EvolveHypothesisEnvelope(RuntimeProposal):
+    """Tool envelope for evolve_hypothesis."""
+
+    action: EvolveHypothesis
+    assessment: AgentAssessment | None = Field(
+        default=None,
+        description="Optional unverified interpretation. It is separate from any execution or stopping proposal.",
+    )
+
+
 class StopPlanningEnvelope(RuntimeProposal):
     """Tool envelope for stop_planning."""
 
@@ -142,7 +206,14 @@ _ACTION_ENVELOPES = {
     "revise_hypothesis": ReviseHypothesisEnvelope,
     "stop_planning": StopPlanningEnvelope,
 }
+_V3_ACTION_ENVELOPES = {
+    "execute_candidate": ExecuteCandidateEnvelope,
+    "evolve_hypothesis": EvolveHypothesisEnvelope,
+    "stop_planning": StopPlanningEnvelope,
+}
 _REGISTERED_TOOL_NAMES = frozenset(_ACTION_ENVELOPES)
+_V3_TOOL_NAMES = frozenset(_V3_ACTION_ENVELOPES)
+_ALL_TOOL_NAMES = _REGISTERED_TOOL_NAMES | _V3_TOOL_NAMES
 _ACTION_FIELD_CONTRACT = {
     "execute_candidate": {
         "allowed_fields": ["kind", "candidate_id", "rationale", "evidence_refs"],
@@ -155,6 +226,14 @@ _ACTION_FIELD_CONTRACT = {
         ],
         "forbidden_fields": ["candidate_id"],
     },
+    "evolve_hypothesis": {
+        "allowed_fields": [
+            "kind", "parent_hypothesis_id", "mechanism", "applicability",
+            "predictions", "code_edits", "config_overrides", "rationale",
+            "evidence_refs", "diagnostic_refs",
+        ],
+        "forbidden_fields": ["candidate_id", "hypothesis_id", "_revision_id"],
+    },
     "stop_planning": {
         "allowed_fields": ["kind", "rationale", "evidence_refs"],
         "forbidden_fields": ["candidate_id", "hypothesis_id", "revision"],
@@ -162,10 +241,13 @@ _ACTION_FIELD_CONTRACT = {
 }
 
 _ACTION_ADAPTER = TypeAdapter(RuntimeAction)
+_OPEN_ACTION_ADAPTER = TypeAdapter(OpenRuntimeAction)
 _SAFE_PATH_COMPONENTS = frozenset(
-    {"action", "assessment", "execute_candidate", "revise_hypothesis", "stop_planning"}
-    | {name for model in (ExecuteCandidate, ReviseHypothesis, StopPlanning,
-                          AgentAssessment, DecisionEnvelope)
+    {"action", "assessment", "execute_candidate", "revise_hypothesis",
+     "evolve_hypothesis", "stop_planning"}
+    | {name for model in (ExecuteCandidate, ReviseHypothesis, CodeEditProposal,
+                          EvolveHypothesis, StopPlanning, AgentAssessment,
+                          DecisionEnvelope, EvolveHypothesisEnvelope)
        for name in model.model_fields}
 )
 _SAFE_FEEDBACK_SEGMENTS = _SAFE_PATH_COMPONENTS | frozenset({
@@ -223,10 +305,13 @@ def _payload(payload: Any) -> Any:
     return payload
 
 
-def parse_action(payload: Any) -> ExecuteCandidate | ReviseHypothesis | StopPlanning:
+def parse_action(
+    payload: Any, *, allow_evolve: bool = False
+) -> ExecuteCandidate | EvolveHypothesis | ReviseHypothesis | StopPlanning:
     """Parse an independent action object (or JSON), without reading assessment."""
+    adapter = _OPEN_ACTION_ADAPTER if allow_evolve else _ACTION_ADAPTER
     try:
-        return _ACTION_ADAPTER.validate_python(_payload(payload))
+        return adapter.validate_python(_payload(payload))
     except ValidationError as exc:
         raise _validation_error(exc) from None
 
@@ -255,20 +340,40 @@ def decision_schema() -> dict[str, Any]:
     return DecisionEnvelope.model_json_schema(mode="validation")
 
 
-def action_tool_schemas() -> dict[str, dict[str, Any]]:
-    """Generate strict per-action JSON schemas keyed by registered tool name."""
+def v3_action_tool_schemas() -> dict[str, dict[str, Any]]:
+    """Generate strict per-action JSON schemas for research-runtime/v3."""
     return {
         name: model.model_json_schema(mode="validation")
-        for name, model in _ACTION_ENVELOPES.items()
+        for name, model in _V3_ACTION_ENVELOPES.items()
     }
 
 
-def normalize_tool_payload(tool_name: str, raw_args: Any) -> dict[str, Any]:
+def action_tool_schemas(*, protocol: str = "research-runtime/v1") -> dict[str, dict[str, Any]]:
+    """Generate strict per-action JSON schemas keyed by registered tool name."""
+    if protocol == "research-runtime/v1":
+        envelopes = _ACTION_ENVELOPES
+    elif protocol == "research-runtime/v3":
+        envelopes = _V3_ACTION_ENVELOPES
+    else:
+        raise _protocol_error([{"path": "$", "rule": "unsupported_protocol"}])
+    return {
+        name: model.model_json_schema(mode="validation")
+        for name, model in envelopes.items()
+    }
+
+
+def normalize_tool_payload(
+    tool_name: str,
+    raw_args: Any,
+    *,
+    allowed_tools: frozenset[str] | set[str] | None = None,
+) -> dict[str, Any]:
     """Normalize wrapped or flat tool arguments into {'action': ..., 'assessment': ...}."""
     data = _payload(raw_args)
     if not isinstance(data, dict):
         raise _protocol_error([{"path": "$", "rule": "dict_type"}])
-    if not isinstance(tool_name, str) or tool_name not in _REGISTERED_TOOL_NAMES:
+    permitted = _REGISTERED_TOOL_NAMES if allowed_tools is None else frozenset(allowed_tools)
+    if not isinstance(tool_name, str) or tool_name not in permitted:
         raise _protocol_error([{"path": "action.kind", "rule": "tool_name_mismatch"}])
     if "action" in data:
         if set(data) - {"action", "assessment"}:
@@ -336,24 +441,41 @@ def format_repair_feedback(
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return secret-free, structured contract-repair guidance for a single retry."""
+    surface = context.get("action_surface") if isinstance(context, dict) else None
+    is_v3_surface = isinstance(surface, dict) and "evolve_hypothesis" in surface
+    is_v3 = is_v3_surface or (
+        isinstance(context, dict) and context.get("planning_protocol") == "research-runtime/v3"
+    )
     safe_kind = action_kind if isinstance(action_kind, str) and action_kind in _ACTION_FIELD_CONTRACT else None
     if safe_kind is not None:
         allowed_fields: Any = list(_ACTION_FIELD_CONTRACT[safe_kind]["allowed_fields"])
         forbidden_fields: Any = list(_ACTION_FIELD_CONTRACT[safe_kind]["forbidden_fields"])
     else:
-        allowed_fields = {k: list(v["allowed_fields"]) for k, v in _ACTION_FIELD_CONTRACT.items()}
-        forbidden_fields = {k: list(v["forbidden_fields"]) for k, v in _ACTION_FIELD_CONTRACT.items()}
+        visible_kinds = _V3_TOOL_NAMES if is_v3 else _REGISTERED_TOOL_NAMES
+        allowed_fields = {
+            k: list(v["allowed_fields"])
+            for k, v in _ACTION_FIELD_CONTRACT.items()
+            if k in visible_kinds
+        }
+        forbidden_fields = {
+            k: list(v["forbidden_fields"])
+            for k, v in _ACTION_FIELD_CONTRACT.items()
+            if k in visible_kinds
+        }
 
     eligible_execute: list[str] = []
     eligible_revise: list[str] = []
+    eligible_evolve_parents: list[str] = []
     available_refs: list[str] = []
+    available_diag_refs: list[str] = []
+    allowed_code_files: list[str] = []
     stop_allowed = True
 
     if isinstance(context, dict):
-        surface = context.get("action_surface")
         if isinstance(surface, dict):
             exec_surface = surface.get("execute_candidate") or {}
             rev_surface = surface.get("revise_hypothesis") or {}
+            evo_surface = surface.get("evolve_hypothesis") or {}
             stop_surface = surface.get("stop_planning") or {}
             eligible_execute = [
                 x for x in (exec_surface.get("eligible_candidate_ids") or [])
@@ -363,8 +485,23 @@ def format_repair_feedback(
                 x for x in (rev_surface.get("eligible_hypothesis_ids") or [])
                 if isinstance(x, str)
             ]
-            available_refs = [
-                x for x in (rev_surface.get("available_evidence_refs") or [])
+            eligible_evolve_parents = [
+                x for x in (evo_surface.get("eligible_parent_hypothesis_ids") or [])
+                if isinstance(x, str)
+            ]
+            available_refs = sorted({
+                x for x in (
+                    list(rev_surface.get("available_evidence_refs") or [])
+                    + list(evo_surface.get("available_evidence_refs") or [])
+                )
+                if isinstance(x, str)
+            })
+            available_diag_refs = [
+                x for x in (evo_surface.get("available_diagnostic_refs") or [])
+                if isinstance(x, str)
+            ]
+            allowed_code_files = [
+                x for x in (evo_surface.get("allowed_code_files") or [])
                 if isinstance(x, str)
             ]
             stop_allowed = bool(stop_surface.get("allowed", True))
@@ -391,7 +528,7 @@ def format_repair_feedback(
             })
             stop_allowed = True
 
-    return {
+    feedback = {
         "validation_errors": _sanitize_validation_errors(error),
         "action_kind": safe_kind,
         "allowed_fields": allowed_fields,
@@ -401,6 +538,11 @@ def format_repair_feedback(
         "available_evidence_refs": available_refs,
         "stop_allowed": stop_allowed,
     }
+    if safe_kind == "evolve_hypothesis" or is_v3:
+        feedback["eligible_evolve_parent_hypothesis_ids"] = eligible_evolve_parents
+        feedback["available_diagnostic_refs"] = available_diag_refs
+        feedback["allowed_code_files"] = allowed_code_files
+    return feedback
 
 
 def decision_instructions() -> str:
@@ -417,9 +559,11 @@ def decision_instructions() -> str:
 
 
 __all__ = [
-    "AgentAssessment", "DecisionEnvelope", "ExecuteCandidate", "ExecuteCandidateEnvelope",
-    "ReviseHypothesis", "ReviseHypothesisEnvelope", "RuntimeAction", "StopPlanning",
-    "StopPlanningEnvelope", "action_tool_schemas", "decision_instructions",
-    "decision_schema", "format_repair_feedback", "normalize_tool_payload",
-    "parse_action", "parse_assessment", "parse_decision",
+    "AgentAssessment", "CodeEditProposal", "DecisionEnvelope", "EvolveHypothesis",
+    "EvolveHypothesisEnvelope", "ExecuteCandidate", "ExecuteCandidateEnvelope",
+    "OpenRuntimeAction", "ReviseHypothesis", "ReviseHypothesisEnvelope",
+    "RuntimeAction", "StopPlanning", "StopPlanningEnvelope",
+    "action_tool_schemas", "decision_instructions", "decision_schema",
+    "format_repair_feedback", "normalize_tool_payload", "parse_action",
+    "parse_assessment", "parse_decision", "v3_action_tool_schemas",
 ]

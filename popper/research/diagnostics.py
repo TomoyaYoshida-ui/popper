@@ -24,6 +24,7 @@ from ..core import (
     resolve_evaluator,
 )
 from ..domains.protocol import ALIGNED_PREDICTION
+from .runtime_facade import REGISTERED_PLANNING_PROTOCOLS
 
 DIAG_SCHEMA = "research-diagnostics/v1"
 DIAG_CONTEXT_SCHEMA = "research-diagnostics-context/v1"
@@ -284,8 +285,11 @@ def validate_dev_split_policy(
         if other != normalized:
             raise ProtocolError("experiment.json and judgment-protocol.json declare conflicting dev_split_policy")
 
-    if planning_protocol is not None and planning_protocol != "research-runtime/v1":
-        raise ProtocolError("dev_split_policy is only permitted with planning_protocol == 'research-runtime/v1'")
+    if planning_protocol is not None and planning_protocol not in REGISTERED_PLANNING_PROTOCOLS:
+        raise ProtocolError(
+            "dev_split_policy is only permitted with planning_protocol in "
+            "{'research-runtime/v1', 'research-runtime/v3'}"
+        )
 
     if evaluator_id is not None:
         pack = evaluator_pack(evaluator_id)

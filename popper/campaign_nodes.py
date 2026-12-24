@@ -19,6 +19,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .core import Experiment, ProtocolError, read_json
+from .research.runtime_facade import REGISTERED_PLANNING_PROTOCOLS
 from .candidate_contract import contract_from_spec, validate_candidate
 from .materialize import Materializer
 from .orchestrator import CampaignFatal
@@ -66,7 +67,7 @@ def _registered_planning(state):
     if not (root / ".popper" / "state.db").is_file():
         raise CampaignFatal("项目未初始化，请先运行 popper experiment init")
     protocol = read_json(root / "experiment.json").get("metadata", {}).get("planning_protocol")
-    if protocol not in {None, "research-runtime/v1"}:
+    if protocol is not None and protocol not in REGISTERED_PLANNING_PROTOCOLS:
         raise ProtocolError("未支持的研究规划协议，不能退回旧执行通道")
     return root if protocol else None
 

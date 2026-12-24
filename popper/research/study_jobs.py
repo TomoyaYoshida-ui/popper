@@ -12,6 +12,7 @@ from ..core import Experiment, ProtocolError, canonical, digest, file_hash, read
 from ..eventlog import GENESIS_HASH, chained_body, verify_hash_chain
 from ..storage import SQLiteStorageAdapter
 from .readout import read_research_state
+from .runtime_facade import REGISTERED_PLANNING_PROTOCOLS
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
 
@@ -50,9 +51,9 @@ def preview_study_action(run_dir, action, max_steps=1, envelope=None):
                          if row.get("hypothesis_id") == past), None)
     ready = last_action == "request_confirmation"
     protocol = core["spec"].get("metadata", {}).get("planning_protocol")
-    if protocol not in {None, "research-runtime/v1"}:
+    if protocol is not None and protocol not in REGISTERED_PLANNING_PROTOCOLS:
         raise ProtocolError("未支持的研究规划协议，不能退回旧执行通道")
-    if protocol == "research-runtime/v1":
+    if protocol in REGISTERED_PLANNING_PROTOCOLS:
         if action == "autopilot":
             raise ProtocolError("当前冻结规划适配器未声明生成代码权限，不支持 autopilot")
         registered = [d for d in decisions if d.get("actor") == "registered_confirmation_controller"
@@ -64,15 +65,34 @@ def preview_study_action(run_dir, action, max_steps=1, envelope=None):
                 receipt = json.loads(registered[-1]["rationale"])
             except (ValueError, TypeError):
                 raise ProtocolError("登记的候选选择回执无法读取") from None
-            from .project_adapter import RegisteredProjectAdapter
+            from .project_adapter import project_adapter_for
             from .store import ResearchStore
             store = ResearchStore(run_dir / "research.sqlite", readonly=True)
             try:
                 if not store.verify()["ok"]:
                     raise ProtocolError("研究存储完整性检查失败")
-                reader = SimpleNamespace(project=Path(manifest["project"]), manifest=manifest,
-                                         store=store, _verify_inputs=lambda: core)
-                adapter = RegisteredProjectAdapter(reader)
+                hydrated_manifest = {
+                    **manifest,
+                    "configs": dict(manifest.get("configs") or {}),
+                    "candidate_hypothesis_ids": list(manifest.get("candidate_hypothesis_ids") or []),
+                }
+                for design in store.list("design"):
+                    if (
+                        design.get("execution_config") is not None
+                        and design.get("study_id") == hydrated_manifest["study_id"]
+                    ):
+                        hid = design["hypothesis_id"]
+                        hydrated_manifest["configs"][hid] = design["execution_config"]
+                        if hid not in hydrated_manifest["candidate_hypothesis_ids"]:
+                            hydrated_manifest["candidate_hypothesis_ids"].append(hid)
+                reader = SimpleNamespace(
+                    project=Path(hydrated_manifest["project"]),
+                    run_dir=run_dir,
+                    manifest=hydrated_manifest,
+                    store=store,
+                    _verify_inputs=lambda: core,
+                )
+                adapter = project_adapter_for(reader)
                 policy = (adapter.protocol or {}).get("confirmation_policy", {})
                 if policy.get("schema") != "selected_by_registered_dev_metric/v1":
                     raise ProtocolError("研究初始化时未冻结候选选择确认策略")

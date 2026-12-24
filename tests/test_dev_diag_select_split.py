@@ -61,8 +61,12 @@ def test_validate_dev_split_policy_rejects_malformed_and_opt_out_flags(bad_polic
 
 
 def test_validate_dev_split_policy_rejects_non_v1_staged_treatment_and_mismatch():
-    # Rejects non-v1 planning protocols
-    for proto in ("legacy", "research-runtime/v2", "research-runtime/v3"):
+    # Permits research-runtime/v1 and research-runtime/v3; rejects legacy, v2, and unknown protocols
+    normalized_v3 = validate_dev_split_policy(
+        VALID_POLICY, planning_protocol="research-runtime/v3", evaluator_id="mae-v1"
+    )
+    assert normalized_v3 == VALID_POLICY
+    for proto in ("legacy", "research-runtime/v2", "research-runtime/v99"):
         with pytest.raises(ProtocolError, match="research-runtime/v1"):
             validate_dev_split_policy(VALID_POLICY, planning_protocol=proto, evaluator_id="mae-v1")
 

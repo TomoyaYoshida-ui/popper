@@ -113,6 +113,7 @@ class JobSpec:
     gpu_count: int = 0
     require_edit_coverage: bool = False
     sandboxed: bool = True
+    sealed_reads: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self):
         if type(self.require_edit_coverage) is not bool:
@@ -154,12 +155,20 @@ class JobSpec:
                             (self.cpu_time_seconds, "cpu_time_seconds")):
             if value is not None and (type(value) is not int or value < 1):
                 raise ProtocolError(f"JobSpec {name} 必须是正整数或 null")
+        if (not isinstance(self.sealed_reads, (tuple, list))
+                or not all(isinstance(p, str) and bool(p.strip()) for p in self.sealed_reads)):
+            raise ProtocolError("JobSpec sealed_reads 必须是非空字符串 tuple")
+        object.__setattr__(self, "sealed_reads", tuple(self.sealed_reads))
 
     def payload(self):
         value = asdict(self)
         value["args"] = list(self.args)
         value["inputs"] = [asdict(item) for item in self.inputs]
         value["outputs"] = list(self.outputs)
+        if self.sealed_reads:
+            value["sealed_reads"] = list(self.sealed_reads)
+        else:
+            value.pop("sealed_reads", None)
         return value
 
     @classmethod
@@ -169,6 +178,8 @@ class JobSpec:
         value["args"] = tuple(value.get("args", []))
         value["inputs"] = tuple(InputArtifact(**item) for item in value.get("inputs", []))
         value["outputs"] = tuple(value.get("outputs", []))
+        if "sealed_reads" in value:
+            value["sealed_reads"] = tuple(value["sealed_reads"])
         return cls(**value)
 
     @property
