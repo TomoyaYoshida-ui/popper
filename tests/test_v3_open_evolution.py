@@ -1142,3 +1142,28 @@ def test_v3_nested_private_keys_in_config_overrides_rejected(tmp_path, bad_overr
         ]
     finally:
         controller.close()
+
+
+def test_v3_context_projects_bounded_editable_code_files_only(tmp_path):
+    project = tmp_path / "project"
+    run_dir = tmp_path / "research"
+    _build_v3_vector_project(project, budget=2)
+    initialize(project)
+    ResearchController.initialize(project, run_dir, budget_cap=6)
+    controller = ResearchController(run_dir)
+    try:
+        runtime = controller.planning_runtime(session_id="v3-code-ctx", max_experiments=2)
+        ctx = runtime.context(sandboxed=True)
+        files = ctx.get("editable_code_files")
+        assert isinstance(files, list) and len(files) == 1
+        entry = files[0]
+        assert entry["path"] == "model.py"
+        assert entry["sha256"] == file_hash(project / "model.py")
+        assert "def predict_row" in entry["content"]
+        assert entry["truncated"] is False
+        serialized = json.dumps(files)
+        assert "v3-open-evo-secret" not in serialized
+        assert "confirmation" not in serialized
+    finally:
+        controller.close()
+

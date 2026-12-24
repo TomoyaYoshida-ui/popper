@@ -537,9 +537,47 @@ class ResearchRuntime:
             result['sandbox_tier'] = sandbox.sandbox_tier()
             result['synthesis_policy'] = synth_policy
             result['multiplicity'] = self.adapter.multiplicity_summary()
+            result['editable_code_files'] = self._editable_code_context(
+                synth_policy.get('allowed_code_files') or [],
+                code_file_hashes,
+            )
         if self.profile == 'evidence_driven':
             result['structured_judgments'] = structured
         return result
+
+    def _editable_code_context(self, allowed_files, code_file_hashes):
+        """Project bounded read-only source of allowed_code_files for v3 open evolution."""
+        max_file_bytes = 16384
+        max_total_bytes = 32768
+        project_root = Path(self.controller.project).resolve()
+        entries = []
+        total_bytes = 0
+        for rel in allowed_files:
+            if not isinstance(rel, str) or not rel or rel.startswith('/') or '..' in Path(rel).parts:
+                continue
+            target = project_root / rel
+            try:
+                if target.is_symlink() or not target.is_file():
+                    continue
+                resolved = target.resolve()
+                if not resolved.is_relative_to(project_root):
+                    continue
+                raw_bytes = resolved.read_bytes()
+            except OSError:
+                continue
+            budget = min(max_file_bytes, max_total_bytes - total_bytes)
+            if budget <= 0:
+                break
+            truncated = len(raw_bytes) > budget
+            text = raw_bytes[:budget].decode('utf-8', errors='replace')
+            total_bytes += min(len(raw_bytes), budget)
+            entries.append({
+                'path': rel,
+                'sha256': code_file_hashes.get(rel),
+                'content': text,
+                'truncated': truncated,
+            })
+        return entries
 
     def _reject(self, message, path, rule):
         error = ProtocolError(message)

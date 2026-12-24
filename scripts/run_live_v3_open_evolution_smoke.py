@@ -360,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.offline_smoke:
             client: Any = make_offline_callable(info["hid_v1"])
         else:
+            from popper.request_lifecycle import RequestLimits
             from popper.transport.pydantic_planner import PydanticPlannerClient
 
             budget = ModelRequestBudget(
@@ -376,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.model,
                 diagnostics_dir=out / "diagnostics",
                 request_budget=budget,
+                request_limits=RequestLimits(total_timeout=180.0, read_timeout=90.0),
             )
 
         outcome = rt.run(client, sandboxed=True)
