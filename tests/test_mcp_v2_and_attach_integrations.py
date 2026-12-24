@@ -684,3 +684,19 @@ def test_eval_contract_revision_cli_schema_and_invariants(tmp_path):
     assert sc_c["arms"]["hardened_typed_contract"]["revision_count"] == 1
     assert sc_c["deltas"]["v2_judgment_unlocked"] is True
     assert sc_c["deltas"]["hardened_completed_expected_trajectory"] is True
+
+
+def test_attach_excludes_mcp_and_proof_json_from_dataset_discovery(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "train.csv").write_text("x,y\n1,2\n3,4\n", encoding="utf-8")
+    (ws / "proof-bundle.json").write_text('{"schema":"research_proof_bundle/v1"}\n', encoding="utf-8")
+    res = attach_project(ws, write_mcp_config=True)
+    detected_paths = {d["path"] for d in res["detected"]["datasets"]}
+    assert "train.csv" in detected_paths
+    assert ".mcp.json" not in detected_paths
+    assert "proof-bundle.json" not in detected_paths
+    for cmd in res.get("recommended_commands", []):
+        assert ".mcp.json" not in cmd
+
+
