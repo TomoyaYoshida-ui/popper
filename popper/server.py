@@ -1,4 +1,5 @@
 """Loopback-only workstation for one explicitly selected experiment project."""
+import base64
 import datetime
 import hashlib
 import json
@@ -37,6 +38,7 @@ from .materialize import Materializer
 from .orchestrator import Orchestrator
 from .research.readout import controller_routing_readiness, read_research_state
 from .research.evidence_binding import render_research_evidence
+from .research.proof_bundle import compile_proof_bundle, verify_proof_bundle
 from .research.workbench_drafts import create_workbench_bound_draft
 from .research.workbench_drafts import (bound_draft_paths, list_workbench_bound_drafts,
                                         preview_agent_bound_draft,
@@ -978,6 +980,14 @@ class Workstation(ThreadingHTTPServer):
 
     def review_bound_draft_from_workbench(self, study_id, draft_id, reason):
         return self._service('deliverables').dispatch('review_bound_draft_from_workbench', study_id, draft_id, reason)
+
+    def export_proof_bundle_bytes(self, study_id):
+        return self._service('deliverables').dispatch('export_proof_bundle_bytes', study_id)
+
+    def verify_proof_bundle_bytes(self, zip_bytes, *, public_key_pem=None, require_signature=False):
+        return self._service('deliverables').dispatch(
+            'verify_proof_bundle_bytes', zip_bytes,
+            public_key_pem=public_key_pem, require_signature=require_signature)
 
     def followup_preview(self, parent_study_id):
         return self._service('research').dispatch('followup_preview', parent_study_id)

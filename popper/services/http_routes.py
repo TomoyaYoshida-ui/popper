@@ -54,8 +54,25 @@ class HttpRoutesService(HostService):
                 return self.send(409, api_failure(ErrorCode.INVALID_REQUEST, str(error), trace_id=trace_id), extra_headers=headers)
         is_followup_preview = len(parts) == 5 and parts[:3] == ['api', 'v1', 'research'] and (parts[4] == 'followup-preview')
         is_evidence_preview = len(parts) == 5 and parts[:3] == ['api', 'v1', 'research'] and (parts[4] == 'evidence-preview')
+        is_proof_bundle = len(parts) == 5 and parts[:3] == ['api', 'v1', 'research'] and (parts[4] == 'proof-bundle')
         is_bound_drafts_list = len(parts) == 5 and parts[:3] == ['api', 'v1', 'research'] and (parts[4] == 'bound-drafts')
         is_bound_draft_detail = len(parts) == 6 and parts[:3] == ['api', 'v1', 'research'] and (parts[4] == 'bound-drafts')
+        if is_proof_bundle:
+            trace_id = new_trace_id()
+            headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]
+            if not self.authorized():
+                return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Missing session token', trace_id=trace_id), extra_headers=headers)
+            try:
+                zip_bytes, filename, summary = self.server.export_proof_bundle_bytes(parts[3])
+                headers.extend([
+                    ('Content-Disposition', f'attachment; filename="{filename}"'),
+                    ('X-Popper-Bundle-SHA256', summary['bundle_sha256']),
+                ])
+                return self.send(200, zip_bytes, 'application/zip', extra_headers=headers)
+            except LookupError as error:
+                return self.send(404, api_failure(ErrorCode.NOT_FOUND, str(error), trace_id=trace_id), extra_headers=headers)
+            except (FileNotFoundError, OSError, ProtocolError, ValueError, KeyError) as error:
+                return self.send(409, api_failure(ErrorCode.INVALID_REQUEST, str(error), trace_id=trace_id), extra_headers=headers)
         if is_bound_drafts_list or is_bound_draft_detail:
             trace_id = new_trace_id()
             headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]
@@ -335,6 +352,7 @@ class HttpRoutesService(HostService):
         WorkspaceVersionConflict = self.dependencies.WorkspaceVersionConflict
         api_failure = self.dependencies.api_failure
         api_success = self.dependencies.api_success
+        base64 = self.dependencies.base64
         json = self.dependencies.json
         new_trace_id = self.dependencies.new_trace_id
         preview_study_action = self.dependencies.preview_study_action
@@ -345,6 +363,48 @@ class HttpRoutesService(HostService):
             return
         if self._handle_task_context('POST', route, tool_parts, {}):
             return
+        if route == '/api/v1/research/proof-bundle/verify':
+            trace_id = new_trace_id()
+            headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]
+            if not self.authorized():
+                return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Missing session token', trace_id=trace_id), extra_headers=headers)
+            if not self.origin_ok():
+                return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Cross-origin request rejected', trace_id=trace_id), extra_headers=headers)
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 16 * 1024 * 1024:
+                    raise ProtocolError('Proof Bundle 验证请求长度不合法')
+                envelope = json.loads(self.rfile.read(size))
+                allowed = {'schema_version', 'bundle_b64', 'public_key_pem', 'require_signature'}
+                if not isinstance(envelope, dict) or set(envelope) - allowed or 'bundle_b64' not in envelope:
+                    raise ProtocolError('Proof Bundle 验证信封字段不合法')
+                if 'schema_version' in envelope and envelope['schema_version'] != '1.0':
+                    raise ProtocolError('不支持的 Proof Bundle 验证 schema_version')
+                bundle_b64 = envelope.get('bundle_b64')
+                if not isinstance(bundle_b64, str) or not bundle_b64.strip():
+                    raise ProtocolError('bundle_b64 必须是非空 Base64 字符串')
+                public_key_pem = envelope.get('public_key_pem')
+                if public_key_pem is not None and not isinstance(public_key_pem, str):
+                    raise ProtocolError('public_key_pem 必须是字符串或 null')
+                require_signature = envelope.get('require_signature', False)
+                if type(require_signature) is not bool:
+                    raise ProtocolError('require_signature 必须是布尔值')
+                try:
+                    zip_bytes = base64.b64decode(bundle_b64, validate=True)
+                except ValueError as exc:
+                    raise ProtocolError('bundle_b64 不是合法 Base64') from exc
+                if not 0 < len(zip_bytes) <= 16 * 1024 * 1024:
+                    raise ProtocolError('解码后的 Proof Bundle 体积超过 16 MiB 限制')
+                result = self.server.verify_proof_bundle_bytes(
+                    zip_bytes,
+                    public_key_pem=public_key_pem,
+                    require_signature=require_signature,
+                )
+                return self.send(200, api_success(result, trace_id=trace_id), extra_headers=headers)
+            except (ValueError, ProtocolError) as error:
+                return self.send(400, api_failure(ErrorCode.INVALID_REQUEST, str(error), trace_id=trace_id), extra_headers=headers)
+            except Exception:
+                return self.send(500, api_failure(ErrorCode.EXECUTION_FAILED, 'Unable to verify Proof Bundle', trace_id=trace_id, retryable=True), extra_headers=headers)
         if route == '/api/research/resume':
             trace_id = new_trace_id()
             headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]

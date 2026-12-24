@@ -87,3 +87,36 @@ class DeliverablesService(HostService):
                 return flow.review_bound(draft / 'manuscript.md', run_dir, evidence, spec_path, reason)
             finally:
                 experiment.close()
+
+    def export_proof_bundle_bytes(self, study_id):
+        Path = self.dependencies.Path
+        ProtocolError = self.dependencies.ProtocolError
+        compile_proof_bundle = self.dependencies.compile_proof_bundle
+        tempfile = self.dependencies.tempfile
+        run_dir = self.research_run_for_study(study_id)
+        with tempfile.TemporaryDirectory(prefix='popper-proof-http-') as staged:
+            safe_id = ''.join(ch if ch.isalnum() or ch in '._-' else '_' for ch in str(study_id))
+            out_zip = Path(staged) / f'proof-bundle-{safe_id}.zip'
+            summary = compile_proof_bundle(run_dir, out_zip, format='zip')
+            zip_bytes = out_zip.read_bytes()
+        if len(zip_bytes) > 16 * 1024 * 1024:
+            raise ProtocolError('Proof Bundle 体积超过 16 MiB 限制')
+        return (zip_bytes, out_zip.name, summary)
+
+    def verify_proof_bundle_bytes(self, zip_bytes, *, public_key_pem=None, require_signature=False):
+        Path = self.dependencies.Path
+        ProtocolError = self.dependencies.ProtocolError
+        tempfile = self.dependencies.tempfile
+        verify_proof_bundle = self.dependencies.verify_proof_bundle
+        if not isinstance(zip_bytes, (bytes, bytearray)) or not zip_bytes:
+            raise ProtocolError('Proof Bundle 字节不能为空')
+        if len(zip_bytes) > 16 * 1024 * 1024:
+            raise ProtocolError('Proof Bundle 体积超过 16 MiB 限制')
+        with tempfile.TemporaryDirectory(prefix='popper-proof-verify-') as staged:
+            bundle_file = Path(staged) / 'proof-bundle.zip'
+            bundle_file.write_bytes(bytes(zip_bytes))
+            return verify_proof_bundle(
+                bundle_file,
+                public_key_pem=public_key_pem,
+                require_signature=require_signature,
+            )

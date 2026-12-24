@@ -58,6 +58,8 @@ EVENT_PAYLOAD_KEYS = {
     "problem_proposed": {"proposal_id", "problem_sha256", "split_declaration_sha256"},
     "problem_approved": {"proposal_id", "problem_sha256", "experiment_sha256"},
     "metric_registered": {"metric_id", "implementation_sha256", "fixture_sha256", "approver"},
+    "multisource_registered": {"bundle_sha256", "source_count", "primary_seal_sha256",
+                               "source_hashes_sha256"},
 }
 
 _INT_RE = re.compile(r"^-?(0|[1-9][0-9]*)$")

@@ -17,6 +17,7 @@ judgment three-states.
 from __future__ import annotations
 
 from contextlib import nullcontext
+import hashlib
 import inspect
 import threading
 
@@ -30,10 +31,12 @@ from .literature_context import (CLAIM_FIELDS, LITERATURE_KINDS, LiteratureClaim
                                  claimed_literature_ids, literature_claim_from,
                                  literature_request_blocked, load_literature_hits)
 from .memory_context import project_memory_context, record_action_memory
+from .multisource import summarize_multisource_for_context
 from .resume_context import probe_last_action, project_resume_context
 from .project_adapter import RegisteredProjectAdapter
 from .runtime_protocol import (ExecuteCandidate, ReviseHypothesis, StopPlanning,
-                               decision_instructions, parse_action, parse_assessment)
+                               _protocol_error, decision_instructions,
+                               format_repair_feedback, parse_action, parse_assessment)
 from .scoop_context import (SCOOP_CLAIM_FIELDS, SCOOP_KINDS, ScoopClaim,
                             claimed_scoop_ids, citable_novelty_ids,
                             load_scoop_hits, scoop_claim_from,
@@ -159,9 +162,41 @@ class ResearchRuntime:
                 self, max_probe=self.max_decisions)
         study = self.store.get('study', self.study_id)
         integrity = self.store.verify() if hasattr(self.store, 'verify') else {}
+        eligible_ids = [c['hypothesis_id'] for c in candidates if not c['executed']]
+        available_obs_refs = sorted({ref for item in raw for ref in item['evidence_refs']})
         result = {'project': project, 'objective': project['objective'],
                   'primary_scope_id': project['primary_scope_id'], 'scopes': project['scopes'],
+                  'scope_mapping': project['scope_mapping'],
+                  'action_surface': {
+                      'execute_candidate': {
+                          'allowed': remaining > 0 and bool(eligible_ids),
+                          'eligible_candidate_ids': eligible_ids,
+                          'required_fields': ['kind', 'candidate_id', 'rationale', 'evidence_refs'],
+                          'forbidden_fields': ['hypothesis_id', 'revision'],
+                      },
+                      'revise_hypothesis': {
+                          'allowed': bool(eligible_ids) and bool(available_obs_refs),
+                          'eligible_hypothesis_ids': eligible_ids,
+                          'requires_nonempty_evidence_refs': True,
+                          'available_evidence_refs': available_obs_refs,
+                          'required_fields': [
+                              'kind', 'hypothesis_id', 'mechanism', 'applicability',
+                              'predictions', 'rationale', 'evidence_refs',
+                          ],
+                          'forbidden_fields': ['candidate_id'],
+                          'semantics': (
+                              'Appends a new hypothesis version for an unexecuted registered candidate '
+                              'based on prior dev OBS-* evidence.'
+                          ),
+                      },
+                      'stop_planning': {
+                          'allowed': True,
+                          'required_fields': ['kind', 'rationale', 'evidence_refs'],
+                          'forbidden_fields': ['candidate_id', 'hypothesis_id', 'revision'],
+                      },
+                  },
                   'candidates': candidates, 'raw_evidence': raw,
+                  'multisource': summarize_multisource_for_context(self.controller.project),
                   'literature': load_literature_hits(*roots),
                   'scoop': load_scoop_hits(*roots),
                   'fulltext': load_fulltext_excerpts(*roots),
@@ -203,7 +238,7 @@ class ResearchRuntime:
             if not set(fulltext_claimed) <= known:
                 self._reject('规划动作引用了本次上下文中不存在的全文摘录 id',
                              'action.fulltext_ids', 'unknown_fulltext')
-            if isinstance(raw, dict) and raw.get('kind') in FULLTEXT_KINDS:
+            if isinstance(raw, dict) and isinstance(raw.get('kind'), str) and raw.get('kind') in FULLTEXT_KINDS:
                 return fulltext_claim_from(raw, fulltext_claimed)
             raw = {key: value for key, value in raw.items()
                    if key not in FULLTEXT_CLAIM_FIELDS}
@@ -220,7 +255,7 @@ class ResearchRuntime:
             if not set(scoop_claimed) <= known:
                 self._reject('规划动作引用了本次上下文中不存在的查新/文献 id',
                              'action.scoop_ids', 'unknown_scoop')
-            if isinstance(raw, dict) and raw.get('kind') in SCOOP_KINDS:
+            if isinstance(raw, dict) and isinstance(raw.get('kind'), str) and raw.get('kind') in SCOOP_KINDS:
                 return scoop_claim_from(raw, scoop_claimed)
             raw = {key: value for key, value in raw.items()
                    if key not in SCOOP_CLAIM_FIELDS and key not in CLAIM_FIELDS}
@@ -238,7 +273,7 @@ class ResearchRuntime:
             if not set(claimed) <= known:
                 self._reject('规划动作引用了本次检索上下文中不存在的文献 id',
                              'action.literature_ids', 'unknown_literature')
-        if isinstance(raw, dict) and raw.get('kind') in LITERATURE_KINDS:
+        if isinstance(raw, dict) and isinstance(raw.get('kind'), str) and raw.get('kind') in LITERATURE_KINDS:
             return literature_claim_from(raw, claimed or [])
         if isinstance(raw, dict) and claimed is not None:
             raw = {key: value for key, value in raw.items() if key not in CLAIM_FIELDS}
@@ -503,15 +538,57 @@ class ResearchRuntime:
                             prompt = (planning_prompt if isinstance(planning_prompt, str)
                                       and planning_prompt.strip() else decision_instructions())
                             for repair in range(2):
+                                attempt_index = repair + 1
                                 request = context if repair == 0 else {'context': context, 'validation_errors': feedback}
                                 payload = client(prompt, request,
                                                  logical_request_id=key, on_progress=on_progress,
                                                  cancel_event=cancel)
                                 try:
-                                    if not isinstance(payload, dict) or set(payload) - {'action', 'assessment'}:
-                                        raise ProtocolError('Decision envelope fields are invalid')
+                                    response_sha256 = digest(payload)
+                                except (TypeError, ValueError):
+                                    response_sha256 = hashlib.sha256(repr(payload).encode()).hexdigest()
+                                raw_action = payload.get('action') if isinstance(payload, dict) else None
+                                raw_kind = raw_action.get('kind') if isinstance(raw_action, dict) else None
+                                action_kind = (
+                                    raw_kind
+                                    if isinstance(raw_kind, str)
+                                    and raw_kind in {'execute_candidate', 'revise_hypothesis', 'stop_planning'}
+                                    else None
+                                )
+                                received_id = digest({
+                                    'kind': 'model_response_received',
+                                    'logical_request_id': key,
+                                    'attempt': attempt_index,
+                                })
+                                self._write('model_response_received', received_id, {
+                                    'kind': 'model_response_received',
+                                    'event_id': received_id,
+                                    'attempt_index': attempt_index,
+                                    'logical_request_id': key,
+                                    'response_sha256': response_sha256,
+                                    'action_kind': action_kind,
+                                })
+                                try:
+                                    if not isinstance(payload, dict):
+                                        raise _protocol_error([{'path': '$', 'rule': 'dict_type'}])
+                                    if set(payload) - {'action', 'assessment'}:
+                                        raise _protocol_error([{'path': '<unknown>', 'rule': 'extra_forbidden'}])
+                                    if 'action' not in payload:
+                                        raise _protocol_error([{'path': 'action', 'rule': 'missing'}])
                                     action = self._parse_proposal_action(payload.get('action'), context)
                                     self._validate_action(action, context)
+                                    accepted_id = digest({
+                                        'kind': 'model_output_accepted',
+                                        'logical_request_id': key,
+                                        'attempt': attempt_index,
+                                    })
+                                    self._write('model_output_accepted', accepted_id, {
+                                        'kind': 'model_output_accepted',
+                                        'event_id': accepted_id,
+                                        'attempt_index': attempt_index,
+                                        'logical_request_id': key,
+                                        'action_kind': getattr(action, 'kind', action_kind),
+                                    })
                                     break
                                 except ProtocolError as error:
                                     details = getattr(error, 'details', None) or []
@@ -520,9 +597,28 @@ class ResearchRuntime:
                                             'no_fulltext_hits'}
                                            for item in details):
                                         raise
+                                    feedback = format_repair_feedback(
+                                        error, action_kind=action_kind, context=context,
+                                    )
+                                    rejected_id = digest({
+                                        'kind': 'model_response_rejected',
+                                        'logical_request_id': key,
+                                        'attempt': attempt_index,
+                                    })
+                                    self._write('model_response_rejected', rejected_id, {
+                                        'kind': 'model_response_rejected',
+                                        'event_id': rejected_id,
+                                        'attempt_index': attempt_index,
+                                        'logical_request_id': key,
+                                        'consumed_send': True,
+                                        'correction_attempt': attempt_index == 2,
+                                        'action_kind': action_kind,
+                                        'details': feedback['validation_errors'],
+                                        'response_sha256': response_sha256,
+                                    })
                                     if repair:
+                                        error.category = getattr(error, 'category', None) or 'action_contract_rejected'
                                         raise
-                                    feedback = getattr(error, 'details', [{'path': 'action', 'rule': 'registered_action_or_evidence'}])
                 self.apply_proposal(payload, step=step, trusted_local=trusted_local,
                     sandboxed=sandboxed, should_cancel=should_cancel)
                 if self.records('planner_closed'):
