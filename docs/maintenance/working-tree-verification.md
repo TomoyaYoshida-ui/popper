@@ -81,3 +81,35 @@
 - 默认产品路径：已登记研究 → ResearchController + ResearchRuntime。
 - `popper adaptive`：描述性基准，默认不开 live。
 - `research campaign`：编排图；未真正执行 → `outcome=skipped`（含 dispatch / propose / variant / 缺配置的 materialize）；已有产物幂等复用仍 `success`。
+
+---
+
+## 2026-12-24：M1–M3 契约加固、多源证据与 Proof Bundle / MCP / Attach 验收
+
+**提交链**（分支 `autopilot`，基于 `37008a7`）：
+`25b6c9a`（M1 动作契约加固、范围语义与离线对照）→ `19d40fa`（M2 多源异构登记与离线 Proof Bundle）→ `3c5041d`（M3 `popper attach`、零依赖 stdio MCP 服务端与对抗探针）→ `a55c8ec`（`attach` 排除 `.mcp.json`/`proof-bundle.json` 误扫描 + 实测脚本）→ `074d689`（移除线上 JSON Schema `pattern="\S"`，修复 Qwen 受限解码器 1 字符截断）。
+
+### 自动化与离线验证
+
+| 命令 | 结果 |
+|------|------|
+| 裸全量 `python -m pytest -q --tb=line` | **1957 passed**, **32 skipped**, 764 subtests passed（**0 failed**）。 |
+| 前端 `cd frontend && npm test`（vitest run） | **25 files / 172 tests passed**（**0 failed**）。 |
+| M1–M3 新增套件 6 文件（`test_action_space_repair` / `test_proof_bundle` / `test_mcp_and_attach` / `test_mcp_v2_and_attach_integrations` / `test_multisource_intake` / `test_challenger_probes`） | **94 passed**（`074d689` 后 `test_runtime_protocol` + `test_pydantic_planner` + `test_action_space_repair` **70 passed**）。 |
+| 离线确定性 A/B 对照 `python evaluation/eval_contract_revision.py`（`offline_zero_network: true`） | Scenario A 失败单元 **8/18 → 0/18**（`slip_recovery_rate: 0.0 → 1.0`）；Scenario B 双重拒绝落盘且零密钥泄漏；Scenario C 跑通 `execute_candidate → revise_hypothesis (v1→v2) → execute_candidate → stop_planning`（`v2_primary_judgment: supported`）。 |
+| 端到端 CLI + `popper attach` + `popper mcp --mode v2` + `Proof Bundle` | `attach --apply --mcp-config --ci`、`bundle export/verify`（`ok: true`, `holdout_labels_excluded: true`）与篡改检测（exit 1）全通过；MCP v2 实测 8 工具在线，未带引文声明被稿件门禁拦截，`resources/read` 越权读 `research.sqlite`/`test.json` 被阻断。 |
+
+### 真实大模型小样本实测（`qwen3.8-flash`，阿里云北京 MaaS）
+
+命令：`.\.venv-reliability\Scripts\python.exe scripts/run_live_t02_smoke.py --out .acceptance/live-t02-tool-planner-smoke-v2 --model qwen3.8-flash`
+
+| 指标 | 修复前 `a55c8ec`（含 `pattern="\S"`） | 修复后 `074d689`（移除线上正则） |
+|------|--------------------------------------|-----------------------------------|
+| `T02-evidence_driven-r0` | `failed`（`action_contract_rejected`，ID 被截断为 `"H"`） | **`development_completed`**（4 执行 / 4 决策 / **0 拒绝**，44,732 token） |
+| `T02-generic_iteration-r0` | `failed`（`action_contract_rejected`，ID 被截断为 `"H"`） | **`development_completed`**（4 执行 / 4 决策 / **0 拒绝**，44,336 token） |
+| 选定 Finalist（`dev:slice:s2`） | `null` | 两单元均锁定 `H-d162fb6cc1b50e19`（`figs_multi`, `features=[0,1]`，dev MAE **`0.2502`** vs 含偏移特征候选 `1.0927`，约 77% 降幅） |
+| 未知预留 token | `0` | `0`（总计 8 次调用、89,068 token） |
+| 真实模型 `revisions` | `0` | `0`（两单元均跑满 4 次实验上限 `experiment_limit` 结束，尚未验证真实自主修订） |
+
+> 边界说明：本轮真实模型仅跑了 2 个 T02 开发集单元（未开封确认集，未跑全 27 单元队列），尚不能据此推算全队列完成率或宣称已验证真实自主修订能力。
+
