@@ -4,7 +4,7 @@ import os
 import sys
 from pathlib import Path
 
-from .core import Experiment, ProtocolError, canonical, initialize, read_json
+from .core import Experiment, ProtocolError, canonical, initialize, portable_path, read_json
 from .demo import (
     CASES as DEMO_CASES,
     initialize_demo,
@@ -116,6 +116,14 @@ def main(argv=None):
     intake.add_argument("--id-column", default=None)
     intake.add_argument("--id-lists", default=None)
     intake.add_argument("--target-column", default=None)
+    intake_bundle = research_commands.add_parser(
+        "intake-bundle", help="登记多源异构数据捆绑包并封存主键对齐")
+    intake_bundle.add_argument("project", type=Path)
+    intake_bundle.add_argument("--spec", type=Path, required=True)
+    intake_bundle.add_argument("--no-existing-seal", action="store_true")
+    verify_intake = research_commands.add_parser(
+        "verify-intake", help="校验多源数据接入清单与哈希链")
+    verify_intake.add_argument("project", type=Path)
     recipe = research_commands.add_parser("recipe", help="预处理配方的提案、批准与编译")
     recipe_commands = recipe.add_subparsers(dest="recipe_command", required=True)
     recipe_propose = recipe_commands.add_parser("propose")
@@ -222,6 +230,23 @@ def main(argv=None):
     verify_benchmark = research_commands.add_parser(
         "verify-benchmark", help="重新核验跨领域基准报告与保留的原始研究证据")
     verify_benchmark.add_argument("out_dir", type=Path)
+    bundle = research_commands.add_parser(
+        "bundle", help="编译或离线验证可移植 Proof Bundle")
+    bundle_commands = bundle.add_subparsers(dest="bundle_command", required=True)
+    bundle_export = bundle_commands.add_parser(
+        "export", help="将研究 run_dir 编译为离线可验证 Proof Bundle")
+    bundle_export.add_argument("run_dir", type=Path)
+    bundle_export.add_argument("out_path", type=Path)
+    bundle_export.add_argument("--format", choices=("zip", "dir"), default="zip")
+    bundle_export.add_argument("--manuscript-json", type=Path, default=None)
+    bundle_export.add_argument("--sign-key", type=Path, default=None,
+                               help="可选 Ed25519 私钥 PEM 文件，用于签名 Proof Bundle")
+    bundle_verify = bundle_commands.add_parser(
+        "verify", help="离线校验 Proof Bundle 完整性、事件链与声明重算")
+    bundle_verify.add_argument("bundle_path", type=Path)
+    bundle_verify.add_argument("--public-key", type=Path, default=None,
+                               help="可选 Ed25519 公钥 PEM 文件")
+    bundle_verify.add_argument("--require-signature", action="store_true")
     execute_design = research_commands.add_parser(
         "execute-design", help="在沙箱中执行匹配已预注册候选的冻结设计")
     execute_design.add_argument("run_dir", type=Path)
@@ -716,6 +741,37 @@ def main(argv=None):
                         help="column 使用该列；ratio 使用分子除以分母")
     search.add_argument("--claim-direction", choices=("positive", "negative"), default=None,
                         help="事先写死的方向；省略则只在搜索集上锁定一次")
+    attach_cmd = commands.add_parser(
+        "attach", help="扫描现有科研工作区并可选接入 .popper-intake / 初始化研究")
+    attach_cmd.add_argument("workspace", type=Path)
+    attach_cmd.add_argument("--apply", action="store_true")
+    attach_cmd.add_argument("--data", default=None)
+    attach_cmd.add_argument("--target", default=None)
+    attach_cmd.add_argument("--split-column", default=None)
+    attach_cmd.add_argument("--source-note", default="Attached local workspace dataset")
+    attach_cmd.add_argument("--split-strategy", default=None)
+    attach_cmd.add_argument("--seed", type=int, default=42)
+    attach_cmd.add_argument("--train-ratio", default="0.6")
+    attach_cmd.add_argument("--dev-ratio", default="0.2")
+    attach_cmd.add_argument("--holdout-ratio", default="0.2")
+    attach_cmd.add_argument("--run-dir", type=Path, default=None)
+    attach_cmd.add_argument("--mcp-config", action="store_true")
+    attach_cmd.add_argument("--ci", action="store_true")
+    attach_cmd.add_argument("--force", action="store_true")
+    mcp_cmd = commands.add_parser(
+        "mcp", help="以零依赖 stdio JSON-RPC 2.0 启动受限 MCP 服务端")
+    mcp_cmd.add_argument(
+        "--root", type=Path, action="append", default=None,
+        help="允许访问的工作区根目录（可重复；默认当前工作目录）")
+    mcp_cmd.add_argument(
+        "--mode", choices=("legacy", "v2"), default="legacy",
+        help="MCP 服务端模式：legacy（默认 7 工具 JSONL）或 v2（8 工具 + Content-Length/JSONL）")
+    mcp_cmd.add_argument(
+        "--project", type=Path, default=None,
+        help="可选默认项目目录（v2 模式）")
+    mcp_cmd.add_argument(
+        "--run-dir", type=Path, default=None,
+        help="可选默认研究运行目录（v2 模式）")
     args = parser.parse_args(argv)
     experiment = None
     research_controller = None
@@ -792,6 +848,25 @@ def main(argv=None):
                     holdout_ratio=args.holdout_ratio, source_note=args.source_note,
                     format=args.format, column=args.column, id_column=args.id_column,
                     id_lists=args.id_lists, target_column=args.target_column)
+                print(canonical(result))
+                return 0
+            elif args.research_command == "intake-bundle":
+                from .research.multisource import register_multisource_bundle
+                spec_path = args.spec
+                if not spec_path.exists():
+                    rel_spec = portable_path(str(args.spec))
+                    if rel_spec is not None and (args.project / rel_spec).exists():
+                        spec_path = args.project / rel_spec
+                result = register_multisource_bundle(
+                    args.project,
+                    read_json(spec_path),
+                    allow_existing_seal=not args.no_existing_seal,
+                )
+                print(canonical(result))
+                return 0
+            elif args.research_command == "verify-intake":
+                from .research.multisource import verify_multisource_bundle
+                result = verify_multisource_bundle(args.project)
                 print(canonical(result))
                 return 0
             elif args.research_command == "recipe":
@@ -1045,6 +1120,30 @@ def main(argv=None):
                     result = {"spans": tracer.spans()}
                 else:
                     result = {"privacy_clean": tracer.privacy_scan()}
+            elif args.research_command == "bundle":
+                from .research.proof_bundle import compile_proof_bundle, verify_proof_bundle
+                if args.bundle_command == "export":
+                    sign_pem = (
+                        args.sign_key.read_text(encoding="utf-8")
+                        if args.sign_key else None
+                    )
+                    result = compile_proof_bundle(
+                        args.run_dir,
+                        args.out_path,
+                        format=args.format,
+                        manuscript_json=args.manuscript_json,
+                        signing_private_key_pem=sign_pem,
+                    )
+                else:
+                    pub_pem = (
+                        args.public_key.read_text(encoding="utf-8")
+                        if args.public_key else None
+                    )
+                    result = verify_proof_bundle(
+                        args.bundle_path,
+                        public_key_pem=pub_pem,
+                        require_signature=args.require_signature,
+                    )
             else:
                 if args.research_command in {"run", "confirm", "implement"}:
                     if bool(args.base_url) != bool(args.model):
@@ -1317,6 +1416,49 @@ def main(argv=None):
             result = experiment.archive_events(Path(args.project) / ".popper" / "archive")
         elif args.command == "experiment" and args.experiment_command == "isolation":
             result = isolation_status(args.project)
+        elif args.command == "attach":
+            if (args.mcp_config or args.ci) and not args.apply:
+                raise ProtocolError("写入 .mcp.json 或 CI 工作流需要显式传入 --apply")
+            from .research.attach import attach_workspace
+            result = attach_workspace(
+                args.workspace,
+                apply=args.apply,
+                data=args.data,
+                target_column=args.target,
+                split_column=args.split_column,
+                source_note=args.source_note,
+                split_strategy=args.split_strategy,
+                seed=args.seed,
+                train_ratio=args.train_ratio,
+                dev_ratio=args.dev_ratio,
+                holdout_ratio=args.holdout_ratio,
+                run_dir=args.run_dir,
+            )
+            if args.apply and (args.mcp_config or args.ci):
+                from .attach import write_attach_integrations
+                result["attach_integrations"] = write_attach_integrations(
+                    args.workspace,
+                    write_mcp_config=args.mcp_config,
+                    write_ci_workflow=args.ci,
+                    force=args.force,
+                )
+        elif args.command == "mcp":
+            if args.mode == "v2":
+                from .mcp_server import MCPServer
+                roots = tuple(args.root) if args.root else (
+                    tuple(dict.fromkeys(p for p in (args.project, args.run_dir) if p is not None))
+                    or (Path.cwd(),)
+                )
+                server = MCPServer(
+                    roots,
+                    default_project=args.project,
+                    default_run_dir=args.run_dir,
+                )
+                return server.serve_stdio()
+            from .mcp_server import PopperMCPServer
+            roots = tuple(args.root) if args.root else (Path.cwd(),)
+            server = PopperMCPServer(roots)
+            return server.serve()
         else:
             experiment = Experiment(args.project)
             if args.experiment_command == "search":
@@ -1342,6 +1484,9 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
         if (args.command == "research" and args.research_command == "benchmark"
                 and result["status"] != "passed"):
+            return 1
+        if (args.command == "research" and args.research_command == "bundle"
+                and args.bundle_command == "verify" and not result.get("ok")):
             return 1
         if args.command == "demo" and args.demo_command == "smoke" and not result.get("ok"):
             return 1
