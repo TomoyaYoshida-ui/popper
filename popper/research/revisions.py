@@ -84,6 +84,11 @@ class CodeEdit:
         object.__setattr__(self, "path", normalized)
         if not isinstance(self.replacement, str) or not self.replacement.strip():
             raise ProtocolError("CodeEdit replacement 不能为空")
+        object.__setattr__(
+            self,
+            "replacement",
+            self.replacement.replace("\r\n", "\n").replace("\r", "\n"),
+        )
         if len(self.replacement.encode("utf-8")) > 300_000:
             raise ProtocolError("单个 CodeEdit 不能超过 300KB")
         try:
@@ -217,11 +222,15 @@ class RevisionStore:
                 for relative, item in source_files.items():
                     destination = code_dir / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    destination.write_text(item["content"], encoding="utf-8")
+                    destination.write_text(
+                        item["content"].replace("\r\n", "\n").replace("\r", "\n"),
+                        encoding="utf-8",
+                        newline="\n",
+                    )
                 for edit in edits:
                     destination = code_dir / edit.path
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    destination.write_text(edit.replacement, encoding="utf-8")
+                    destination.write_text(edit.replacement, encoding="utf-8", newline="\n")
                 files = {str(path.relative_to(code_dir)).replace("\\", "/"): file_hash(path)
                          for path in sorted(code_dir.rglob("*.py"))}
                 manifest = {"schema_version": "1.0", "revision_id": revision_id,

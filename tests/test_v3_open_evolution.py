@@ -1167,3 +1167,51 @@ def test_v3_context_projects_bounded_editable_code_files_only(tmp_path):
     finally:
         controller.close()
 
+
+def test_v3_crlf_replacement_normalizes_newlines_and_matches_trace_line_numbers(tmp_path):
+    """Regression: CRLF in model replacement must not double-blank lines on Windows and trigger UnexecutedRevision."""
+    project = tmp_path / "project"
+    run_dir = tmp_path / "research"
+    info = _build_v3_vector_project(project, budget=2)
+    initialize(project)
+    ResearchController.initialize(project, run_dir, budget_cap=8)
+    controller = ResearchController(run_dir)
+    try:
+        h1 = info["hid_v1"]
+        runtime = controller.planning_runtime(session_id="v3-crlf", max_experiments=2)
+        step0 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "execute_candidate",
+                    "candidate_id": h1,
+                    "rationale": "Evaluate initial candidate before CRLF evolution.",
+                    "evidence_refs": [],
+                },
+                "assessment": None,
+            },
+            step=0,
+            sandboxed=True,
+        )
+        diags = load_diagnostics(run_dir)
+        diag_id = diags[0]["diag_id"]
+        crlf_code = BASE_MODEL_SOURCE.replace(
+            "    return 1.0 * x",
+            "    return 1.0 * x + 4.0 * (x ** 2)",
+        ).replace("\n", "\r\n")
+        payload = _evolve_payload(
+            h1,
+            crlf_code,
+            obs_refs=[step0["observation_id"]],
+            diag_refs=[diag_id],
+        )
+        result = runtime.apply_proposal(payload, step=1, sandboxed=True)
+        h2 = result["child_hypothesis_id"]
+        assert h2.startswith("H-evo-")
+        rev_file = run_dir / "revisions" / result["revision_id"] / "code" / "model.py"
+        assert b"\r\r\n" not in rev_file.read_bytes()
+        assert b"\r\n" not in rev_file.read_bytes()
+        assert _dev_select_s9_mae(controller, h2) < 0.5
+    finally:
+        controller.close()
+
+
