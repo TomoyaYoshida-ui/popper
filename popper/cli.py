@@ -1153,17 +1153,31 @@ def main(argv=None):
                               if args.model else None)
                 else:
                     policy = None
+                is_readonly_cmd = (
+                    (args.research_command == "status")
+                    or (args.research_command == "plan" and getattr(args, "context_only", False))
+                )
                 worker = None
                 if getattr(args, "worker_url", None):
-                    worker = RemoteWorker(args.worker_url,
-                                          revisions=RevisionStore(args.run_dir / "revisions"))
-                research_controller = ResearchController(args.run_dir, policy=policy,
-                                                         worker=worker,
-                                                         harness=_build_code_harness(
-                                                             getattr(args, "harness", None),
-                                                             getattr(args, "base_url", None),
-                                                             getattr(args, "model", None),
-                                                             args.run_dir / "model-diagnostics"))
+                    worker = RemoteWorker(
+                        args.worker_url,
+                        revisions=RevisionStore(
+                            args.run_dir / "revisions",
+                            create=not is_readonly_cmd,
+                        ),
+                    )
+                research_controller = ResearchController(
+                    args.run_dir,
+                    policy=policy,
+                    worker=worker,
+                    harness=_build_code_harness(
+                        getattr(args, "harness", None),
+                        getattr(args, "base_url", None),
+                        getattr(args, "model", None),
+                        args.run_dir / "model-diagnostics",
+                    ),
+                    readonly=is_readonly_cmd,
+                )
                 if args.research_command == 'plan':
                     if bool(args.base_url) != bool(args.model):
                         raise ProtocolError('--base-url 和 --model 必须同时提供')

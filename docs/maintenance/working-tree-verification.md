@@ -144,4 +144,19 @@
   - `proof_bundle_compiled: true`、`proof_bundle_verified: true`、`holdout_labels_excluded: true`、`store_integrity_ok: true`。
   - 3 次校验拒绝（`parseable_registered_tool`、`original_sha256_mismatch`、`unknown_evidence`）均在重试中自动修复成功。
 
+---
+
+## 2026-12-24：M5（Leap 2）长程科研记忆与两层假设演化图谱验收
+
+**实现范围**（分支 `autopilot`，基于 `2167bf4`）：
+`popper/research/schema.py`（`RESEARCH_SCHEMA_VERSION=3` 仅增非事件侧车表 `diagnostic_sidecar`、`lineage_sidecar`、`failure_mode_ledger`，保持 `events` 哈希链与 `Proof Bundle v1` 兼容）、`store.py`、`revisions.py`、`workers/local.py`、`controller.py`、`readout.py`、`memory_context.py`、`runtime.py`、`cli.py`、`mcp_server.py`、新增 `popper/research/knowledge_index.py`（可重建只读跨研究侧车索引 `.popper-index/knowledge.sqlite`）及 `evaluation/eval_memory_graph.py`。
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| 全量 `python -m pytest -q --tb=line` | **2058 passed**, **33 skipped**, 764 subtests passed（**0 failed**）。 |
+| 前端 `cd frontend && npm test`（vitest run） | **25 files / 172 tests passed**（**0 failed**）。 |
+| 独立复跑 M5 新增 5 测试文件（`test_schema_v3_migration` / `test_proof_bundle_compat` / `test_mcp_readonly_preview` / `test_evolution_graph_and_dead_ends` / `test_knowledge_index_and_security`） | **40 passed**（**0 failed**，82.4s）。 |
+| 独立复跑离线消融 `python evaluation/eval_memory_graph.py` | 退出码 `0`；`experiments_to_valid: 4 → 1`（`-75.0%`）、`cross_study_confirmation_leaks: 0`（自动剥离重叠数据集研究确认记录）、`poison_rejection_rate: 1.0 (16/16)`。 |
+
+
 

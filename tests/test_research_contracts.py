@@ -618,9 +618,22 @@ class SchemaMigrationTests(unittest.TestCase):
                          "confirmation extra 未安装（cryptography）：confirmation 库不在内")
     def test_every_store_reports_the_same_schema_version(self):
         import runpy
+        import sqlite3
         from popper.core import Experiment, initialize
         from popper.research.confirmation_service import HoldoutService
-        from popper.research.schema import SCHEMA_VERSION, schema_version
+        from popper.research.schema import (
+            BUDGET_SCHEMA_VERSION,
+            HOLDOUT_SCHEMA_VERSION,
+            RESEARCH_SCHEMA_VERSION,
+            STATE_SCHEMA_VERSION,
+            migrate_budget,
+            schema_version,
+        )
+
+        self.assertEqual(2, STATE_SCHEMA_VERSION)
+        self.assertEqual(3, RESEARCH_SCHEMA_VERSION)
+        self.assertEqual(2, BUDGET_SCHEMA_VERSION)
+        self.assertEqual(2, HOLDOUT_SCHEMA_VERSION)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -633,20 +646,26 @@ class SchemaMigrationTests(unittest.TestCase):
 
             exp = Experiment(project)
             try:
-                self.assertEqual(SCHEMA_VERSION, schema_version(exp.db))
+                self.assertEqual(STATE_SCHEMA_VERSION, schema_version(exp.db))
             finally:
                 exp.close()
 
             store = ResearchStore(root / "research" / "research.sqlite")
             try:
-                # 预算总账与研究状态同库，因此只有一个版本号。
-                self.assertEqual(SCHEMA_VERSION, schema_version(store._unsafe_conn))
+                self.assertEqual(RESEARCH_SCHEMA_VERSION, schema_version(store._unsafe_conn))
             finally:
                 store.close()
 
+            budget_db = sqlite3.connect(root / "standalone_budget.sqlite")
+            try:
+                migrate_budget(budget_db)
+                self.assertEqual(BUDGET_SCHEMA_VERSION, schema_version(budget_db))
+            finally:
+                budget_db.close()
+
             holdout = HoldoutService(root / "holdout")
             try:
-                self.assertEqual(SCHEMA_VERSION, schema_version(holdout._db))
+                self.assertEqual(HOLDOUT_SCHEMA_VERSION, schema_version(holdout._db))
             finally:
                 holdout.close()
 

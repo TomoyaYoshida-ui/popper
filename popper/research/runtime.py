@@ -35,6 +35,7 @@ from .literature_context import (CLAIM_FIELDS, LITERATURE_KINDS, LiteratureClaim
                                  claimed_literature_ids, literature_claim_from,
                                  literature_request_blocked, load_literature_hits)
 from .memory_context import project_memory_context, record_action_memory
+from .knowledge_index import project_study_evolution_context, query_knowledge_priors
 from .multisource import summarize_multisource_for_context
 from .resume_context import probe_last_action, project_resume_context
 from .project_adapter import project_adapter_for
@@ -513,6 +514,22 @@ class ResearchRuntime:
                     'forbidden_fields': ['candidate_id', 'hypothesis_id', 'revision'],
                 },
             }
+        explicit_index = getattr(self.controller, 'knowledge_index_path', None)
+        evolution_lineage = project_study_evolution_context(
+            self.store,
+            getattr(self.controller, 'run_dir', None),
+            self.study_id,
+            dev_split_active=dev_split_active,
+        )
+        retrieval_priors = query_knowledge_priors(
+            self.study_id,
+            run_dir=getattr(self.controller, 'run_dir', None),
+            manifest=getattr(self.controller, 'manifest', None),
+            store=self.store,
+            index_path=explicit_index,
+            objective=project.get('objective'),
+            family_id=(getattr(self.controller, 'manifest', None) or {}).get('family_id'),
+        )
         result = {'project': project, 'objective': project['objective'],
                   'primary_scope_id': project['primary_scope_id'], 'scopes': project['scopes'],
                   'scope_mapping': project['scope_mapping'],
@@ -523,6 +540,8 @@ class ResearchRuntime:
                   'scoop': load_scoop_hits(*roots),
                   'fulltext': load_fulltext_excerpts(*roots),
                   'diagnostics': diagnostics_ctx,
+                  'evolution_lineage': evolution_lineage,
+                  'retrieval_priors': retrieval_priors,
                   'memory': project_memory_context(self.controller.run_dir),
                   'resume': project_resume_context(
                       self.controller.run_dir,

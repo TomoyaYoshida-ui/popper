@@ -100,14 +100,18 @@ class CodeEdit:
 class RevisionStore:
     """将父代码完整复制为内容寻址快照；已有 revision 永不原地修改。"""
 
-    def __init__(self, root):
+    def __init__(self, root, *, create: bool = True):
         self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        self._create = bool(create)
+        if self._create:
+            self.root.mkdir(parents=True, exist_ok=True)
 
     def create(self, project, hypothesis_id, design_id, edits, actor,
                parent_revision_id=None, expected_source_control=None, node_kind=None,
                *, require_substantive_change: bool = False,
                allow_cross_hypothesis_parent: bool = False):
+        if not self._create:
+            raise ProtocolError("只读 RevisionStore 禁止写入")
         project = Path(project).resolve()
         if not hypothesis_id or not design_id or not actor:
             raise ProtocolError("revision 必须绑定 hypothesis/design/actor")
@@ -284,6 +288,8 @@ class RevisionStore:
         `manifest` 为 revision.json 完整对象，`code_bytes` 为 {relative_path: bytes}；
         二者均按内容寻址校验后才写入，避免与本地 create() 的信任边界不一致。
         """
+        if not self._create:
+            raise ProtocolError("只读 RevisionStore 禁止写入")
         if manifest.get("revision_id") != revision_id or manifest.get("status") != "immutable":
             raise ProtocolError("materialize revision manifest 身份错误")
         if "REV-" + digest(manifest.get("identity"))[:24] != revision_id:

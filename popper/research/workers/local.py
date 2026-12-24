@@ -22,11 +22,13 @@ _SUPERVISOR_STALE_SECONDS = 20.0
 
 
 class LocalWorker:
-    def __init__(self, root, revision_store, executor=None):
+    def __init__(self, root, revision_store, executor=None, *, create: bool = True):
         self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
+        self._create = bool(create)
+        if self._create:
+            self.root.mkdir(parents=True, exist_ok=True)
         self.revisions = revision_store if isinstance(revision_store, RevisionStore) \
-            else RevisionStore(revision_store)
+            else RevisionStore(revision_store, create=self._create)
         self.executor = executor
         # 内容寻址输入缓存：远程服务端把上传的输入按 SHA-256 落盘到这里，
         # 执行时据此解析输入，从而跨机（本地/云端）共享同一套不可变契约。
@@ -51,6 +53,8 @@ class LocalWorker:
         return source
 
     def submit(self, spec: JobSpec):
+        if not self._create:
+            raise ProtocolError("只读 LocalWorker 禁止写入")
         revision = self.revisions.verify(spec.revision_id)
         revision_path = self.revisions.path(spec.revision_id)
         if file_hash(revision_path / "revision.json") != spec.revision_manifest_sha256:
@@ -107,6 +111,8 @@ class LocalWorker:
                 "receipt_sha256": manifest.get("receipt_sha256")}
 
     def cancel(self, job_id):
+        if not self._create:
+            raise ProtocolError("只读 LocalWorker 禁止写入")
         job_dir = (self.root / job_id).resolve()
         if not job_dir.is_relative_to(self.root):
             raise ProtocolError("job_id 越界")
@@ -170,6 +176,10 @@ class LocalWorker:
         supervisor 的在途 job 保持 running，等待 poll 重连。心跳（单调时间戳）
         而非 pid 作为判活依据——pid 复用不会造成误判漏判。
         """
+        if not self._create:
+            raise ProtocolError("只读 LocalWorker 禁止写入")
+        if not self.root.is_dir():
+            return
         targets = list(job_ids) if job_ids is not None else [
             path.parent.name for path in self.root.glob("JOB-*/job.json")]
         for job_id in targets:
@@ -190,6 +200,8 @@ class LocalWorker:
 
     def list_jobs(self):
         """按 job_id 排序的 [{job_id, status}]，供控制器重连扫描（不再依赖 .root）。"""
+        if not self.root.is_dir():
+            return []
         jobs = []
         for path in self.root.glob("JOB-*/job.json"):
             manifest = read_job_json(path)
@@ -198,6 +210,8 @@ class LocalWorker:
 
     def list_receipts(self):
         """按 job_id 排序的回执列表（含 execution_gate），供状态快照（不再依赖 .root）。"""
+        if not self.root.is_dir():
+            return []
         receipts = [read_job_json(path) for path in self.root.glob("JOB-*/receipt.json")]
         return sorted(receipts, key=lambda item: item["job_id"])
 

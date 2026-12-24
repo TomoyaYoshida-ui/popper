@@ -67,6 +67,8 @@ def research_lifecycle_phase(study_status, core_phase, decisions, *,
 
 
 class ResearchController:
+    _readonly: bool = False
+
     @staticmethod
     def adaptive_runtime(directory, contract, data_paths, baseline_source, **kwargs):
         """Explicit v2 factory; legacy constructors and candidate declarations stay frozen."""
@@ -223,6 +225,20 @@ class ResearchController:
             store.create_study(Study(study_id, family_id, spec["objective"], scope,
                                      data_exposure=(spec["train"], spec["dev"]),
                                      budget_cap=cap))
+            if followup_lineage is not None:
+                store.lineage.add_edge(
+                    study_id=study_id,
+                    source_kind="study",
+                    source_id=followup_lineage["parent_study_id"],
+                    relation="followup_lineage",
+                    target_kind="study",
+                    target_id=study_id,
+                    metadata={
+                        "kind": followup_lineage.get("kind"),
+                        "parent_manifest_sha256": followup_lineage.get("parent_manifest_sha256"),
+                        "parent_input_identity_sha256": followup_lineage.get("parent_input_identity_sha256"),
+                    },
+                )
             if (project / ".popper-intake" / "intake.sqlite").is_file():
                 record_study_budget(project, budget_cap=cap, family_id=family_id,
                                     study_id=study_id, run_dir=run_dir)
@@ -259,25 +275,27 @@ class ResearchController:
         finally:
             controller.close()
 
-    def __init__(self, run_dir, policy=None, worker=None, harness=None):
+    def __init__(self, run_dir, policy=None, worker=None, harness=None, *, readonly: bool = False):
         self.run_dir = Path(run_dir).resolve()
         self.manifest_path = self.run_dir / self.MANIFEST
         if not self.manifest_path.is_file():
             raise ProtocolError("research 尚未初始化")
         self.manifest = read_json(self.manifest_path)
         self.project = Path(self.manifest["project"]).resolve()
-        self.exp = Experiment(self.project)
-        self.store = ResearchStore(self.run_dir / "research.sqlite")
+        self._readonly = bool(readonly)
+        self.exp = Experiment(self.project, readonly=self._readonly)
+        self.store = ResearchStore(self.run_dir / "research.sqlite", readonly=self._readonly)
         try:
             self.policy = policy or EvidenceDrivenPolicy()
             # 编码 Agent 只提案；写入权、预算与覆盖门禁仍在内核（RevisionStore/本类）手里。
             # 自带 propose_revision 的策略被降级成 harness 的一种，控制器不再直连提案者。
             self.harness = harness or harness_for_policy(self.policy)
-            self.evaluator = IndependentEvaluator(self.project, self.run_dir / "evaluations")
-            self.revisions = RevisionStore(self.run_dir / "revisions")
+            self.evaluator = None if self._readonly else IndependentEvaluator(
+                self.project, self.run_dir / "evaluations")
+            self.revisions = RevisionStore(self.run_dir / "revisions", create=not self._readonly)
             # 可通过构造注入替换后端（默认本地分离式 worker），面向 Worker Protocol 解耦。
             self.worker: Worker = worker if worker is not None else LocalWorker(
-                self.run_dir / "jobs", self.revisions)
+                self.run_dir / "jobs", self.revisions, create=not self._readonly)
             for design in self.store.list("design"):
                 if design.get("execution_config") is not None and design.get("study_id") == self.manifest["study_id"]:
                     hid = design["hypothesis_id"]
@@ -286,12 +304,17 @@ class ResearchController:
                         self.manifest["candidate_hypothesis_ids"].append(hid)
             self._verify_inputs()
             # 启动对账：回收上次崩溃/中断遗留的开发集悬空预留，不依赖崩溃前补偿是否跑完。
-            self.store.reconcile_budget(self.manifest["study_id"])
+            if not self._readonly:
+                self.store.reconcile_budget(self.manifest["study_id"])
         except Exception:
             # 构造失败也必须归还 sqlite 句柄：未关闭的连接会锁住研究库，
             # 让上层无法删除/重建研究目录，也让失败原因被后续错误掩盖。
             self.close()
             raise
+
+    def _require_writable(self):
+        if getattr(self, "_readonly", False):
+            raise ProtocolError("只读 ResearchController 禁止写入")
 
     def close(self):
         if getattr(self, "store", None):
@@ -318,11 +341,12 @@ class ResearchController:
         if current != self.manifest["input_identity"]:
             raise ProtocolError("底层实验身份与 research manifest 不一致")
         self._dev_split_config(state)
-        for job in self.worker.list_jobs():
-            if job["status"] in TERMINAL_JOB_STATUSES:
-                self.worker.collect(job["job_id"])
-        # 重连：把「停在 running 但 supervisor 已死」的 job 判基础设施失败（不重跑）。
-        self.worker.reap_stale()
+        if not getattr(self, "_readonly", False):
+            for job in self.worker.list_jobs():
+                if job["status"] in TERMINAL_JOB_STATUSES:
+                    self.worker.collect(job["job_id"])
+            # 重连：把「停在 running 但 supervisor 已死」的 job 判基础设施失败（不重跑）。
+            self.worker.reap_stale()
         external = self._external_submission_record()
         if external is not None:
             from .confirmation_bundle import verify_bundle
@@ -453,7 +477,7 @@ class ResearchController:
         hypothesis = self.store.get("hypothesis", hypothesis_id)
         hyp_version = hypothesis["version"] if hypothesis else 1
         baseline_run_id, baseline_predictions = self._baseline_diag_inputs()
-        generate_and_store_diagnostics(
+        diag = generate_and_store_diagnostics(
             run_dir=self.run_dir,
             project=self.project,
             spec=state["spec"],
@@ -475,6 +499,46 @@ class ResearchController:
             allowed_row_ids=allowed_row_ids,
             source_split=source_split,
             split="dev",
+        )
+        self._record_diagnostic_sidecar(diag)
+
+    def _record_diagnostic_sidecar(self, diag):
+        if getattr(self, "_readonly", False) or not isinstance(diag, dict):
+            return
+        diag_id = diag.get("diag_id")
+        if not isinstance(diag_id, str) or not diag_id:
+            return
+        summary = {
+            "n_rows": diag.get("n_rows"),
+            "metric": diag.get("metric"),
+            "residual_quantiles": diag.get("residual_quantiles", {}),
+            "worst_subgroups": list(diag.get("worst_subgroups", []))[:3],
+            "feature_error_signals": list(diag.get("feature_error_signals", []))[:5],
+            "execution_failure_mode": diag.get("execution_failure_mode"),
+        }
+        self.store.diagnostic_sidecars.upsert(
+            diag_id=diag_id,
+            study_id=diag["study_id"],
+            run_id=diag["run_id"],
+            design_id=diag["design_id"],
+            hypothesis_id=diag["hypothesis_id"],
+            hypothesis_version=diag["hypothesis_version"],
+            source_split=diag["source_split"],
+            artifact_sha256=digest(diag),
+            summary=summary,
+        )
+        self.store.lineage.add_edge(
+            study_id=diag["study_id"],
+            source_kind="run",
+            source_id=diag["run_id"],
+            relation="diagnosed_as",
+            target_kind="diagnostic",
+            target_id=diag_id,
+            metadata={
+                "hypothesis_id": diag["hypothesis_id"],
+                "hypothesis_version": diag["hypothesis_version"],
+                "source_split": diag["source_split"],
+            },
         )
 
     def _record_dev_failure_diagnostic(
@@ -528,7 +592,7 @@ class ResearchController:
             else type(error).__name__
         )
         try:
-            record_failure_diagnostic(
+            diag = record_failure_diagnostic(
                 run_dir=self.run_dir,
                 study_id=self.manifest["study_id"],
                 run_id=run_id,
@@ -545,6 +609,37 @@ class ResearchController:
                 split="dev",
                 dataset_sha256=dataset_sha256,
             )
+            if not getattr(self, "_readonly", False) and isinstance(diag, dict):
+                self._record_diagnostic_sidecar(diag)
+                run_row = self.store.get("run", run_id)
+                raw_cfg = self.manifest.get("configs", {}).get(hypothesis_id)
+                clean_cfg = (
+                    {k: v for k, v in raw_cfg.items() if k != "_revision_id"}
+                    if isinstance(raw_cfg, dict) else {}
+                )
+                failure_mode = diag.get("execution_failure_mode") or {}
+                self.store.failure_modes.record(
+                    study_id=self.manifest["study_id"],
+                    hypothesis_id=hypothesis_id,
+                    hypothesis_version=hyp_version,
+                    design_id=design_id,
+                    revision_id=run_row.get("revision_id") if run_row else None,
+                    source_split=source_split,
+                    failure_kind="execution_failure",
+                    signature_payload={
+                        "config_sig": clean_cfg,
+                        "failure_kind": "execution_failure",
+                        "top_feature_index": None,
+                        "error_type": failure_mode.get("error_type") or error_type,
+                    },
+                    pattern={
+                        "config_signature": clean_cfg,
+                        "error_type": failure_mode.get("error_type") or error_type,
+                        "stage": failure_mode.get("stage") or stage,
+                        "reason": failure_mode.get("reason") or error_type,
+                    },
+                    diagnostic_refs=[diag["diag_id"]],
+                )
         except Exception:
             pass
 
@@ -632,6 +727,63 @@ class ResearchController:
                             and j['comparison_artifact'] == descriptor]
                 result.append(existing[-1] if existing else self.store.record_judgment(
                     hid, version, references, comparison_artifact=descriptor))
+        if not getattr(self, "_readonly", False):
+            for item in result:
+                if item.get("scope") != "dev" or item.get("new_judgment") != "refuted":
+                    continue
+                hid = item["hypothesis_id"]
+                hver = item["hypothesis_version"]
+                design_id = (
+                    observation.get("design_id")
+                    if hid == observation.get("hypothesis_id")
+                    else _design_id(hid, hver)
+                )
+                run_id = (
+                    observation.get("run_id")
+                    if hid == observation.get("hypothesis_id")
+                    else None
+                )
+                run_row = self.store.get("run", run_id) if run_id else None
+                revision_id = run_row.get("revision_id") if run_row else None
+                raw_cfg = self.manifest.get("configs", {}).get(hid)
+                clean_cfg = (
+                    {k: v for k, v in raw_cfg.items() if k != "_revision_id"}
+                    if isinstance(raw_cfg, dict) else {}
+                )
+                diag_rows = [
+                    d for d in self.store.list_diagnostic_sidecars(item["study_id"])
+                    if d.get("hypothesis_id") == hid and d.get("hypothesis_version") == hver
+                ]
+                latest_diag = diag_rows[-1] if diag_rows else None
+                diag_refs = [d["diag_id"] for d in diag_rows[-2:]] if diag_rows else []
+                top_signals = (
+                    list((latest_diag.get("summary") or {}).get("feature_error_signals") or [])[:3]
+                    if latest_diag else []
+                )
+                top_feat_idx = top_signals[0].get("feature_index") if top_signals else None
+                self.store.failure_modes.record(
+                    study_id=item["study_id"],
+                    hypothesis_id=hid,
+                    hypothesis_version=hver,
+                    design_id=design_id,
+                    revision_id=revision_id,
+                    source_split="dev",
+                    failure_kind="refuted_judgment",
+                    signature_payload={
+                        "config_sig": clean_cfg,
+                        "failure_kind": "refuted_judgment",
+                        "top_feature_index": top_feat_idx,
+                        "error_type": None,
+                    },
+                    pattern={
+                        "config_signature": clean_cfg,
+                        "top_feature_index": top_feat_idx,
+                        "top_feature_signals": top_signals,
+                        "reason": item.get("reason") or "refuted_judgment",
+                    },
+                    evidence_refs=list(item.get("observation_refs") or []),
+                    diagnostic_refs=diag_refs,
+                )
         return result
 
     def _mark_development_scored(self, hypothesis_id):
@@ -1074,6 +1226,7 @@ class ResearchController:
     def execute_registered_candidate(self, hypothesis_id, *, expected_version, trusted_local=False,
                                      sandboxed=False, should_cancel=None):
         """One frozen candidate execution, independent of strategy/point-estimate decisions."""
+        self._require_writable()
         if trusted_local==sandboxed:
             raise ProtocolError('必须明确选择 trusted_local 或 sandbox')
         self._verify_inputs(); self._require_scoring_binding()
@@ -1135,6 +1288,7 @@ class ResearchController:
         Evaluated candidates require a separately registered follow-up project.
         """
         from dataclasses import fields
+        self._require_writable()
         self._verify_inputs()
         if (self.exp.state()['phase'] != 'searching' or self._external_is_frozen()
                 or self._registered_selection() is not None):
@@ -1183,10 +1337,30 @@ class ResearchController:
                     data[name] = tuple(data[name])
                 self.store.create_design(ExperimentDesign(**data))
                 self.store.freeze_design(data['design_id'])
+                self.store.lineage.add_edge(
+                    study_id=current['study_id'],
+                    source_kind='hypothesis',
+                    source_id=f"{target}@v{current['version']}",
+                    relation='revised_to',
+                    target_kind='hypothesis',
+                    target_id=f"{target}@v{version}",
+                    metadata={'design_id': data['design_id']},
+                )
+                for ref in proposal.evidence_refs:
+                    self.store.lineage.add_edge(
+                        study_id=current['study_id'],
+                        source_kind='observation',
+                        source_id=ref,
+                        relation='informed_revision',
+                        target_kind='hypothesis',
+                        target_id=f"{target}@v{version}",
+                        metadata={'target': target},
+                    )
         return self.store.get('hypothesis', hypothesis_id)
 
     def prepare_registered_baseline(self, *, trusted_local=False, sandboxed=False,
                                     should_cancel=None):
+        self._require_writable()
         if trusted_local == sandboxed:
             raise ProtocolError('必须明确选择 trusted_local 或 sandbox')
         self._verify_inputs(); self._require_scoring_binding()
@@ -1209,6 +1383,7 @@ class ResearchController:
         The new design keeps its own Run/Observation identity while the core budget,
         immutable registered-code snapshot and independent evaluator stay in force.
         """
+        self._require_writable()
         if not sandboxed:
             raise ProtocolError("Agent 设计执行必须使用 sandbox")
         self._require_sandbox_backend()
@@ -1289,6 +1464,7 @@ class ResearchController:
         Generated code always goes through LocalWorker's OS sandbox. There is no
         trusted-local switch on this path.
         """
+        self._require_writable()
         self._verify_inputs()
         self._require_scoring_binding()
         if self._external_is_frozen():
@@ -1613,6 +1789,7 @@ class ResearchController:
         Run, sandbox, evaluator and Observation path instead of granting the
         worktree subsystem a second execution authority.
         """
+        self._require_writable()
         revision = self.revisions.verify(revision_id)
         identity = revision["identity"]
         parent_id = identity.get("parent_revision_id")
@@ -1965,6 +2142,7 @@ class ResearchController:
                                sandboxed: bool = True, parent_revision_id: str | None = None,
                                should_cancel=None) -> dict:
         """Create, freeze, execute in sandbox, and independently score an evolved hypothesis."""
+        self._require_writable()
         if not sandboxed:
             raise ProtocolError("自主生成代码只能使用 --sandbox，不能 trusted-local 执行")
         self._require_sandbox_backend()
@@ -2123,6 +2301,35 @@ class ResearchController:
                     raise ProtocolError("child design 与既有记录冲突")
                 if existing_design["status"] == DesignStatus.DRAFT.value:
                     self.store.freeze_design(child_design_id)
+            self.store.lineage.add_edge(
+                study_id=self.manifest["study_id"],
+                source_kind="hypothesis",
+                source_id=parent_hid,
+                relation="evolved_to",
+                target_kind="hypothesis",
+                target_id=child_hypothesis_id,
+                metadata={"child_design_id": child_design_id},
+            )
+            if resolved_parent_rev:
+                self.store.lineage.add_edge(
+                    study_id=self.manifest["study_id"],
+                    source_kind="code_revision",
+                    source_id=resolved_parent_rev,
+                    relation="mutated_to",
+                    target_kind="code_revision",
+                    target_id=revision_id,
+                    metadata={"child_hypothesis_id": child_hypothesis_id},
+                )
+            for diag_ref in proposal.diagnostic_refs:
+                self.store.lineage.add_edge(
+                    study_id=self.manifest["study_id"],
+                    source_kind="diagnostic",
+                    source_id=diag_ref,
+                    relation="triggered_evolution",
+                    target_kind="hypothesis",
+                    target_id=child_hypothesis_id,
+                    metadata={"parent_hypothesis_id": parent_hid},
+                )
 
         policy_summary = adapter.synthesis_policy()
         self.exp.authorize_autonomous_candidate(
@@ -2410,6 +2617,7 @@ class ResearchController:
     def run(self, trusted_local=False, sandboxed=False, max_steps=None, auto_confirm=False,
             autonomous_code=False, should_cancel=None, search=None, autonomous_design=False,
             planning_client=None):
+        self._require_writable()
         def check_cancelled():
             if should_cancel is not None and should_cancel():
                 raise ProtocolError("研究执行已取消")
@@ -2640,6 +2848,7 @@ class ResearchController:
 
     def confirm(self, trusted_local=False, sandboxed=False, should_cancel=None):
         """Confirm under the original descriptive development eligibility gate."""
+        self._require_writable()
         if self.uses_registered_planning() or self.uses_open_planning():
             receipt = self.prepare_registered_selection()
             return self.confirm_registered_candidate(receipt['hypothesis_id'],
@@ -2667,6 +2876,7 @@ class ResearchController:
 
     def prepare_registered_selection(self, *, selection_receipt=None):
         """Freeze a verified selection without executing or consuming holdout."""
+        self._require_writable()
         from .project_adapter import project_adapter_for
         prior = self._registered_selection()
         if prior is not None:
@@ -2690,6 +2900,7 @@ class ResearchController:
         The selection Decision is an authorization identity, not a second result
         ledger; saved core results remain the only recovery execution authority.
         """
+        self._require_writable()
         if trusted_local == sandboxed:
             raise ProtocolError("research confirm 必须且只能选择 --trusted-local 或 --sandbox")
         if should_cancel is not None and should_cancel():
@@ -3094,6 +3305,7 @@ class ResearchController:
 
     def prepare_external_confirmation(self):
         """Freeze the selected revision and reserve the original family budget."""
+        self._require_writable()
         from .confirmation_bundle import export_confirmation_bundle, verify_bundle
         self._verify_inputs()
         self._require_scoring_binding()
@@ -3146,6 +3358,7 @@ class ResearchController:
 
     def accept_external_confirmation(self, signed_result):
         """Verify the pinned authority and finish only from its frozen receipt."""
+        self._require_writable()
         from .confirmation_bundle import verify_bundle
         from .confirmation_contracts import validate_result
         self._verify_inputs()

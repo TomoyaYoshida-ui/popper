@@ -10,7 +10,11 @@
 """
 from __future__ import annotations
 
-SCHEMA_VERSION = 2
+STATE_SCHEMA_VERSION = 2
+BUDGET_SCHEMA_VERSION = 2
+HOLDOUT_SCHEMA_VERSION = 2
+RESEARCH_SCHEMA_VERSION = 3
+SCHEMA_VERSION = RESEARCH_SCHEMA_VERSION
 
 _STATE_TABLES = """
 CREATE TABLE IF NOT EXISTS state(
@@ -52,6 +56,47 @@ CREATE TABLE IF NOT EXISTS command_receipts(
     created TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_command_receipts_study
     ON command_receipts(study_id);
+CREATE TABLE IF NOT EXISTS diagnostic_sidecar(
+    diag_id TEXT PRIMARY KEY,
+    study_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    design_id TEXT NOT NULL,
+    hypothesis_id TEXT NOT NULL,
+    hypothesis_version INTEGER NOT NULL,
+    source_split TEXT NOT NULL,
+    artifact_sha256 TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    created_seq INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_diag_sidecar_study
+    ON diagnostic_sidecar(study_id, hypothesis_id);
+CREATE TABLE IF NOT EXISTS lineage_sidecar(
+    edge_id TEXT PRIMARY KEY,
+    study_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    relation TEXT NOT NULL,
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    created_seq INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_lineage_sidecar_study
+    ON lineage_sidecar(study_id, source_id, target_id);
+CREATE TABLE IF NOT EXISTS failure_mode_ledger(
+    pattern_id TEXT PRIMARY KEY,
+    study_id TEXT NOT NULL,
+    hypothesis_id TEXT NOT NULL,
+    hypothesis_version INTEGER NOT NULL,
+    design_id TEXT,
+    revision_id TEXT,
+    source_split TEXT NOT NULL,
+    failure_kind TEXT NOT NULL,
+    signature_hash TEXT NOT NULL,
+    pattern_json TEXT NOT NULL,
+    evidence_refs_json TEXT NOT NULL,
+    diagnostic_refs_json TEXT NOT NULL,
+    created_seq INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_failure_mode_study
+    ON failure_mode_ledger(study_id, signature_hash);
 """
 
 _BUDGET_TABLES = """
@@ -114,8 +159,8 @@ def migrate_state(conn):
     """
     with conn:
         conn.executescript(_STATE_TABLES)
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    return SCHEMA_VERSION
+        conn.execute(f"PRAGMA user_version = {STATE_SCHEMA_VERSION}")
+    return STATE_SCHEMA_VERSION
 
 
 def migrate_research(conn):
@@ -130,12 +175,12 @@ def migrate_research(conn):
             "actor": "TEXT NOT NULL DEFAULT 'legacy'",
             "trace_id": "TEXT NOT NULL DEFAULT 'legacy'",
         })
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         # Research state and its budget ledger form one authoritative store.
         # The adapter uses a savepoint here, so a later migration failure rolls
         # back both schemas and the version marker together.
         migrate_budget(conn)
-    return SCHEMA_VERSION
+        conn.execute(f"PRAGMA user_version = {RESEARCH_SCHEMA_VERSION}")
+    return RESEARCH_SCHEMA_VERSION
 
 
 def migrate_budget(conn):
@@ -151,13 +196,13 @@ def migrate_budget(conn):
         conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_reservation_item "
             "ON reservations(family_id, item)")
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    return SCHEMA_VERSION
+        conn.execute(f"PRAGMA user_version = {BUDGET_SCHEMA_VERSION}")
+    return BUDGET_SCHEMA_VERSION
 
 
 def migrate_holdout(conn):
     """保留集服务库：合同与一次性票据。"""
     with conn:
         conn.executescript(_HOLDOUT_TABLES)
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    return SCHEMA_VERSION
+        conn.execute(f"PRAGMA user_version = {HOLDOUT_SCHEMA_VERSION}")
+    return HOLDOUT_SCHEMA_VERSION

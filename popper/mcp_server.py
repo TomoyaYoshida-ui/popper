@@ -35,7 +35,12 @@ from .research.manuscript_gate import (
     manuscript_body_text,
     validate_manuscript_writing,
 )
-from .research.memory_context import record_memory_entry
+from .research.memory_context import (
+    MEMORY_BLOCKED_PATTERN_STRINGS,
+    normalize_memory_text,
+    record_memory_entry,
+    validate_memory_text,
+)
 from .research.proof_bundle import compile_proof_bundle, verify_proof_bundle
 from .research.readout import read_research_state
 from .research.runtime import ResearchRuntime
@@ -62,20 +67,11 @@ _FORBIDDEN_SQLITE_SUFFIXES = frozenset({
 })
 _FORBIDDEN_JSON_KEYS = frozenset({"holdout_rows", "holdout_labels", "holdout_ids"})
 _MEMORY_NOTE_BLOCKED_RE = re.compile(
-    r"(?:"
-    r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----"
-    r"|\bPOPPER_API_KEY\b|\bOPENAI_API_KEY\b"
-    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
-    r"|\b(?:api_key|secret_key|private_key)\s*[=:]\s*\S+"
-    r"|\bholdout_rows\b|\bholdout_labels\b|\bholdout_ids\b|\boracle_private\b"
-    r"|holdout-seal\.json|oracle-private\.json"
-    r"|\brecord_judgment\b|\boverride[\s_-]+judgment\b"
-    r"|\bclaims\.confirm\b|\bauthorize_confirmation\b|\bauthorize_evidence_write\b"
-    r"|\bconfirm_signed\b|\bset_hypothesis_status\b"
-    r")",
-    re.IGNORECASE,
+    "|".join(f"(?:{pat})" for pat in MEMORY_BLOCKED_PATTERN_STRINGS),
+    re.IGNORECASE | re.MULTILINE,
 )
 _SKIP_SCAN_DIRS = frozenset({
+    ".popper-index",
     ".git",
     ".hg",
     ".svn",
@@ -431,9 +427,12 @@ def _resolve_path_in_roots(
     if not raw_str or not raw_str.strip() or "\x00" in raw_str:
         raise ProtocolError("路径参数不能为空或包含空字节")
 
-    # Reject '..' traversal segments upfront across both POSIX and Windows separators.
-    if ".." in raw_str.replace("\\", "/").split("/"):
+    # Reject '..' traversal segments and '.popper-index' upfront across both POSIX and Windows separators.
+    raw_segments = raw_str.replace("\\", "/").split("/")
+    if ".." in raw_segments:
         raise ProtocolError(f"路径不允许包含 '..' 越界段: {raw_str}")
+    if any(seg.casefold() == ".popper-index" for seg in raw_segments):
+        raise ProtocolError(f"禁止访问跨研究知识索引目录: {raw_str}")
 
     if raw_str == ".":
         rel_path: Path | None = Path(".")
@@ -466,6 +465,10 @@ def _resolve_path_in_roots(
         raise ProtocolError(f"路径包含禁止的符号链接或重解析点: {candidate.name}")
 
     # Also block forbidden names upfront even if target does not exist (e.g. out_path).
+    if any(part.casefold() == ".popper-index" for part in candidate.parts):
+        raise ProtocolError(f"禁止访问跨研究知识索引目录: {candidate.name}")
+    if candidate.name.casefold().startswith("knowledge.sqlite"):
+        raise ProtocolError(f"禁止访问跨研究知识索引文件: {candidate.name}")
     if candidate.name.casefold() in _FORBIDDEN_FILENAMES:
         raise ProtocolError(f"禁止访问保留集敏感文件: {candidate.name}")
     if not allow_sqlite and _has_forbidden_sqlite_suffix(candidate.name):
@@ -498,6 +501,10 @@ def _resolve_path_in_roots(
             raise ProtocolError(f"路径越界（不在允许的根目录内）: {raw_str}")
         cur = cur.parent
 
+    if any(part.casefold() == ".popper-index" for part in resolved.parts):
+        raise ProtocolError(f"禁止访问跨研究知识索引目录: {resolved.name}")
+    if resolved.name.casefold().startswith("knowledge.sqlite"):
+        raise ProtocolError(f"禁止访问跨研究知识索引文件: {resolved.name}")
     if resolved.name.casefold() in _FORBIDDEN_FILENAMES:
         raise ProtocolError(f"禁止访问保留集敏感文件: {resolved.name}")
     if not allow_sqlite and _has_forbidden_sqlite_suffix(resolved.name):
@@ -669,6 +676,12 @@ class _BasePopperMCPServer:
     def _read_resource(self, uri: str, *, allow_multisource: bool = False) -> dict[str, Any]:
         if not isinstance(uri, str) or not uri.startswith("popper://"):
             raise ProtocolError(f"不支持的资源 URI: {uri!r}")
+        decoded_uri = unquote(uri)
+        if (
+            any(seg.casefold() == ".popper-index" for seg in decoded_uri.replace("\\", "/").split("/"))
+            or "knowledge.sqlite" in decoded_uri.casefold()
+        ):
+            raise ProtocolError(f"禁止访问跨研究知识索引资源: {uri}")
         rest = uri.removeprefix("popper://")
         parts = rest.split("/")
 
@@ -788,7 +801,7 @@ class PopperMCPServer(_BasePopperMCPServer):
                 raise ProtocolError("popper.preview_context 参数不合法")
             profile = args.get("profile", "evidence_driven")
             run_path, _manifest = self._validate_run_dir(args["run_dir"])
-            controller = ResearchController(run_path)
+            controller = ResearchController(run_path, readonly=True)
             try:
                 return ResearchRuntime.preview_context(controller, profile=profile)
             finally:
@@ -1060,7 +1073,7 @@ class MCPServer(_BasePopperMCPServer):
                 raise ProtocolError("popper_context_preview 参数不合法")
             profile = args.get("profile", "evidence_driven")
             run_path, _manifest = self._pick_run_dir(args.get("run_dir"))
-            controller = ResearchController(run_path)
+            controller = ResearchController(run_path, readonly=True)
             try:
                 return ResearchRuntime.preview_context(controller, profile=profile)
             finally:
@@ -1189,8 +1202,10 @@ class MCPServer(_BasePopperMCPServer):
             text = args.get("text")
             if not isinstance(text, str) or not text.strip():
                 raise ProtocolError("text 必须是非空字符串")
-            if _MEMORY_NOTE_BLOCKED_RE.search(text):
+            norm_text = normalize_memory_text(text)
+            if _MEMORY_NOTE_BLOCKED_RE.search(text) or _MEMORY_NOTE_BLOCKED_RE.search(norm_text):
                 raise ProtocolError("popper_memory_note 拒绝包含敏感凭据、保留集数据或越权裁定指令的文本")
+            validate_memory_text(text)
             run_path, manifest = self._pick_run_dir(args.get("run_dir"))
             kind = args.get("kind", "resume_checkpoint")
             if not isinstance(kind, str):
@@ -1199,8 +1214,11 @@ class MCPServer(_BasePopperMCPServer):
             if refs is not None:
                 if not isinstance(refs, list) or any(not isinstance(r, str) for r in refs):
                     raise ProtocolError("refs 必须是字符串列表")
-                if any(_MEMORY_NOTE_BLOCKED_RE.search(r) for r in refs):
-                    raise ProtocolError("popper_memory_note refs 包含禁止内容")
+                for r in refs:
+                    norm_r = normalize_memory_text(r)
+                    if _MEMORY_NOTE_BLOCKED_RE.search(r) or _MEMORY_NOTE_BLOCKED_RE.search(norm_r):
+                        raise ProtocolError("popper_memory_note refs 包含禁止内容")
+                    validate_memory_text(r)
             study_id = args.get("study_id") or manifest["study_id"]
             if study_id != manifest["study_id"]:
                 raise ProtocolError("study_id 与 research.json 不一致")

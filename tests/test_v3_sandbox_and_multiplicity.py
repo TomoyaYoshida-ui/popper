@@ -801,14 +801,14 @@ def test_v3_fault_injection_and_proof_bundle_v1_compatibility(tmp_path):
 
         # Tamper CodeRevision on disk -> confirm() fails closed!
         rev_model = r_pb / "revisions" / s1["revision_id"] / "code" / "model.py"
-        original_rev_text = rev_model.read_text(encoding="utf-8")
+        original_rev_bytes = rev_model.read_bytes()
         try:
-            rev_model.write_text(original_rev_text + "\n# tampered\n", encoding="utf-8")
+            rev_model.write_bytes(original_rev_bytes + b"\n# tampered\n")
             with pytest.raises(ProtocolError):
                 c_pb.confirm(sandboxed=True)
             assert c_pb.exp.state()["phase"] == "searching"
         finally:
-            rev_model.write_text(original_rev_text, encoding="utf-8")
+            rev_model.write_bytes(original_rev_bytes)
 
         confirmed = c_pb.confirm(sandboxed=True)
         assert confirmed["phase"] == "concluded"

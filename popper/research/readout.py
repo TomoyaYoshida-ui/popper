@@ -253,6 +253,8 @@ def _project(conn, study_id, manifest, run_dir) -> dict:
 
     events_total = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     graph = _experiment_graph(run_dir, entities, study_id)
+    sidecars = _read_sidecars(conn, study_id)
+    evolution_graph = _evolution_graph(manifest, sidecars, revisions)
     from .claim_projection import project_claim
     seeds = manifest.get("repeat_values", manifest.get("seeds", []))
     split_path = Path(run_dir) / "split-confirmation.json"
@@ -284,7 +286,8 @@ def _project(conn, study_id, manifest, run_dir) -> dict:
             "reflections": entities["reflection"],
             'judgments': entities['judgment'],
             "budget": budget, "events_total": events_total,
-            "experiment_graph": graph, "claim_card": claim_card}
+            "experiment_graph": graph, "evolution_graph": evolution_graph,
+            "claim_card": claim_card}
     from ..demo import summarize_research_status
     from .resume_context import project_resume_context
     integrity = (graph or {}).get("integrity") if isinstance(graph, dict) else {}
@@ -638,3 +641,99 @@ def _experiment_graph(run_dir, entities, study_id):
     return {"schema_version": "1.0", "study_id": study_id,
             "nodes": nodes, "edges": edges,
             "integrity": {"ok": not issues, "issues": issues}}
+
+
+def _has_table(conn, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    ).fetchone() is not None
+
+
+def _read_sidecars(conn, study_id: str) -> dict:
+    diagnostics = []
+    if _has_table(conn, "diagnostic_sidecar"):
+        for r in conn.execute(
+            "SELECT diag_id, study_id, run_id, design_id, hypothesis_id, "
+            "hypothesis_version, source_split, artifact_sha256, summary_json, created_seq "
+            "FROM diagnostic_sidecar WHERE study_id = ? ORDER BY created_seq, diag_id",
+            (study_id,),
+        ):
+            diagnostics.append({
+                "diag_id": r[0],
+                "study_id": r[1],
+                "run_id": r[2],
+                "design_id": r[3],
+                "hypothesis_id": r[4],
+                "hypothesis_version": r[5],
+                "source_split": r[6],
+                "artifact_sha256": r[7],
+                "summary": json.loads(r[8]),
+                "created_seq": r[9],
+            })
+    lineage = []
+    if _has_table(conn, "lineage_sidecar"):
+        for r in conn.execute(
+            "SELECT edge_id, study_id, source_kind, source_id, relation, "
+            "target_kind, target_id, metadata_json, created_seq "
+            "FROM lineage_sidecar WHERE study_id = ? ORDER BY created_seq, edge_id",
+            (study_id,),
+        ):
+            lineage.append({
+                "edge_id": r[0],
+                "study_id": r[1],
+                "source_kind": r[2],
+                "source_id": r[3],
+                "relation": r[4],
+                "target_kind": r[5],
+                "target_id": r[6],
+                "metadata": json.loads(r[7]),
+                "created_seq": r[8],
+            })
+    failure_modes = []
+    if _has_table(conn, "failure_mode_ledger"):
+        for r in conn.execute(
+            "SELECT pattern_id, study_id, hypothesis_id, hypothesis_version, "
+            "design_id, revision_id, source_split, failure_kind, signature_hash, "
+            "pattern_json, evidence_refs_json, diagnostic_refs_json, created_seq "
+            "FROM failure_mode_ledger WHERE study_id = ? ORDER BY created_seq, pattern_id",
+            (study_id,),
+        ):
+            failure_modes.append({
+                "pattern_id": r[0],
+                "study_id": r[1],
+                "hypothesis_id": r[2],
+                "hypothesis_version": r[3],
+                "design_id": r[4],
+                "revision_id": r[5],
+                "source_split": r[6],
+                "failure_kind": r[7],
+                "signature_hash": r[8],
+                "pattern": json.loads(r[9]),
+                "evidence_refs": json.loads(r[10]),
+                "diagnostic_refs": json.loads(r[11]),
+                "created_seq": r[12],
+            })
+    return {
+        "diagnostics": diagnostics,
+        "lineage": lineage,
+        "failure_modes": failure_modes,
+    }
+
+
+def _evolution_graph(manifest: dict, sidecars: dict, revisions: list[dict]) -> dict:
+    return {
+        "schema_version": "1.0",
+        "study_id": manifest.get("study_id"),
+        "followup_lineage": manifest.get("followup_lineage"),
+        "revisions": revisions,
+        "edges": sidecars["lineage"],
+        "failure_modes": sidecars["failure_modes"],
+        "diagnostics": sidecars["diagnostics"],
+        "counts": {
+            "edges": len(sidecars["lineage"]),
+            "failure_modes": len(sidecars["failure_modes"]),
+            "diagnostics": len(sidecars["diagnostics"]),
+            "revisions": len(revisions),
+        },
+    }

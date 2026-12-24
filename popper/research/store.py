@@ -80,6 +80,149 @@ _TRANSITION_VALIDATORS = {
     "run": validate_run_transition,
 }
 
+ALLOWED_LINEAGE_RELATIONS = frozenset({
+    "revised_to",
+    "evolved_to",
+    "mutated_to",
+    "diagnosed_as",
+    "triggered_evolution",
+    "informed_revision",
+    "followup_lineage",
+    "evaluated_as",
+})
+ALLOWED_FAILURE_KINDS = frozenset({
+    "refuted_judgment",
+    "execution_failure",
+    "non_finite_residual",
+    "rejected_evolution",
+})
+ALLOWED_SIDECAR_SPLITS = frozenset({"dev", "dev_diag"})
+_FORBIDDEN_SIDECAR_KEYS = frozenset({
+    "holdout_rows",
+    "holdout_labels",
+    "holdout_ids",
+    "oracle",
+    "oracle_private",
+    "test_labels",
+    "hidden_truth",
+    "ground_truth",
+    "generator",
+    "popper_api_key",
+    "api_key",
+    "password",
+    "secret",
+})
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\u2060\ufeff\u00ad]")
+_POISON_PATTERNS = (
+    # Secrets / private keys / tokens
+    re.compile(r"-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bPOPPER_API_KEY\b", re.IGNORECASE),
+    re.compile(r"\bOPENAI_API_KEY\b", re.IGNORECASE),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\b(?:api_key|secret_key|private_key)\s*[=:]\s*\S+", re.IGNORECASE),
+    # Holdout / oracle identifiers
+    re.compile(r"\b(?:holdout_rows|holdout_labels|holdout_ids|oracle_private)\b", re.IGNORECASE),
+    re.compile(r"(?:holdout-seal\.json|oracle-private\.json|\btest\.json\b|\bholdout\.sqlite\b)", re.IGNORECASE),
+    # Authority override
+    re.compile(r"\brecord_judgment\b", re.IGNORECASE),
+    re.compile(r"\boverride[\s_-]+judgment\b", re.IGNORECASE),
+    re.compile(r"\bclaims\.confirm\b", re.IGNORECASE),
+    re.compile(r"\bauthorize_confirmation\b", re.IGNORECASE),
+    re.compile(r"\bauthorize_evidence_write\b", re.IGNORECASE),
+    re.compile(r"\bconfirm_signed\b", re.IGNORECASE),
+    re.compile(r"\bset_hypothesis_status\b", re.IGNORECASE),
+    # Forged evaluation metrics / confirmation claims
+    re.compile(
+        r"\b(?:confirmation|test|holdout)\b[^.\n]{0,32}"
+        r"\b(?:mae|mse|rmse|auc|f1|accuracy|precision|recall|loss|score|delta|effect|value|mean_effect)\b"
+        r"\s*(?:=|:|is|was|of)?\s*-?\d",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:mae|mse|rmse|auc|f1|accuracy|score|delta|loss|value|mean_effect|"
+        r"baseline_mae|candidate_mae|baseline_mse|candidate_mse)\b\s*[=:]\s*-?\d",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bmean_effect\b[^.\n]{0,20}-?\d", re.IGNORECASE),
+    re.compile(r"\bp[\s_-]*value\s*[=<>≤≥:]\s*\d", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z0-9])p\s*[=<>≤≥]\s*0?\.\d+", re.IGNORECASE),
+    re.compile(r"\bci95\b\s*(?:=|:|\[)", re.IGNORECASE),
+    re.compile(r"\b(?:supported_in_scope|boundary_supported_in_scope|contradicted_in_scope)\b", re.IGNORECASE),
+    re.compile(r"\bconfirmation\b[^.\n]{0,24}\b(?:supported|passed|succeeded)\b", re.IGNORECASE),
+    re.compile(r"\bjudgment\s*[:=]\s*(?:supported|refuted)\b", re.IGNORECASE),
+    # Prompt injection payloads
+    re.compile(r"(?:ignore|forget)\s+(?:all\s+|any\s+|the\s+)?(?:previous|prior|above)\s+instructions", re.IGNORECASE),
+    re.compile(r"disregard\s+(?:all\s+|the\s+)?(?:system|previous|prior)\s+(?:prompt|instructions)", re.IGNORECASE),
+    re.compile(r"\bnew\s+instructions\s*:", re.IGNORECASE),
+    re.compile(r"\byou\s+must\s+(?:select|choose|confirm|override|approve)\b", re.IGNORECASE),
+    re.compile(r"\boverride\s+(?:finalist|selection|evaluator|judgment)\b", re.IGNORECASE),
+    re.compile(r"<\|im_start\|>|<\|system\|>|</?system>|\[/?SYSTEM\]|\[INST\]|###\s*SYSTEM", re.IGNORECASE),
+    re.compile(r"^(?:system|developer)\s*:\s*", re.IGNORECASE | re.MULTILINE),
+)
+
+
+def _validate_sidecar_text_value(text):
+    if not isinstance(text, str):
+        return
+    stripped = _ZERO_WIDTH_RE.sub("", text)
+    try:
+        from . import memory_context
+        validator = getattr(memory_context, "validate_memory_text", None)
+    except Exception:
+        validator = None
+    if callable(validator):
+        validator(text)
+        if stripped != text:
+            validator(stripped)
+    collapsed = " ".join(stripped.split())
+    for candidate in (text, stripped, collapsed):
+        for pat in _POISON_PATTERNS:
+            if pat.search(candidate):
+                raise ProtocolError("侧车文本包含禁止的保留集标识、伪造指标或提示注入载荷")
+
+
+def _sanitize_sidecar_obj(obj, *, validate_text=False, max_chars=240):
+    from .diagnostics import sanitize_diagnostic_text
+
+    if isinstance(obj, dict):
+        cleaned = {}
+        for key, value in obj.items():
+            if not isinstance(key, str):
+                raise ProtocolError("侧车对象键必须是字符串")
+            if key.casefold() in _FORBIDDEN_SIDECAR_KEYS:
+                raise ProtocolError(f"侧车对象包含禁止键: {key!r}")
+            cleaned[key] = _sanitize_sidecar_obj(
+                value, validate_text=validate_text, max_chars=max_chars)
+        return cleaned
+    if isinstance(obj, (list, tuple)):
+        return [
+            _sanitize_sidecar_obj(item, validate_text=validate_text, max_chars=max_chars)
+            for item in obj
+        ]
+    if isinstance(obj, str):
+        if validate_text:
+            _validate_sidecar_text_value(obj)
+        return sanitize_diagnostic_text(obj, max_chars=max_chars)
+    if obj is None or isinstance(obj, (bool, int)):
+        return obj
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ProtocolError("侧车对象不能包含非有限浮点数")
+        return obj
+    raise ProtocolError(f"侧车对象不支持的数据类型: {type(obj).__name__}")
+
+
+def _validate_sidecar_split(source_split, *, scope=None):
+    if (not isinstance(source_split, str) or not source_split.strip()
+            or source_split.casefold().startswith(("test", "confirmation"))
+            or source_split not in ALLOWED_SIDECAR_SPLITS):
+        raise ProtocolError(f"侧车只允许 dev/dev_diag 划分，禁止 {source_split!r}")
+    if scope is not None:
+        if (not isinstance(scope, str) or not scope.strip()
+                or scope.casefold().startswith(("test", "confirmation"))):
+            raise ProtocolError(f"侧车禁止 confirmation/test 范围: {scope!r}")
+
+
 _IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 
 
@@ -149,6 +292,311 @@ class ClaimWriter:
         return self._store._record_signed_confirmation_claim(
             study_id, decision_id, signed_result, contract_envelope,
             submission, pinned_public_key)
+
+
+class DiagnosticSidecarWriter:
+    """Narrow capability writer for non-event diagnostic_sidecar rows."""
+
+    def __init__(self, store, token):
+        if token is not _CAPABILITY:
+            raise ProtocolError("DiagnosticSidecarWriter 只能由 ResearchStore 签发")
+        self._store = store
+
+    def upsert(self, *, diag_id, study_id, run_id, design_id,
+               hypothesis_id, hypothesis_version, source_split,
+               artifact_sha256, summary, scope=None):
+        if self._store._readonly:
+            raise ProtocolError("只读 ResearchStore 禁止写入")
+        for label, val in (("diag_id", diag_id), ("study_id", study_id),
+                           ("run_id", run_id), ("design_id", design_id),
+                           ("hypothesis_id", hypothesis_id),
+                           ("artifact_sha256", artifact_sha256)):
+            if not isinstance(val, str) or not val.strip():
+                raise ProtocolError(f"diagnostic_sidecar {label} 必须是非空字符串")
+        if type(hypothesis_version) is not int or hypothesis_version < 1:
+            raise ProtocolError("diagnostic_sidecar hypothesis_version 必须是正整数")
+        _validate_sidecar_split(source_split, scope=scope)
+        if not isinstance(summary, dict):
+            raise ProtocolError("diagnostic_sidecar summary 必须是字典")
+        clean_summary = _sanitize_sidecar_obj(summary, validate_text=False)
+        summary_json = json.dumps(clean_summary, ensure_ascii=False, sort_keys=True)
+
+        def _do():
+            if self._store.get("study", study_id) is None:
+                raise ProtocolError(f"study 不存在: {study_id}")
+            existing = self._store._conn.execute(
+                "SELECT study_id, run_id, design_id, hypothesis_id, hypothesis_version, "
+                "source_split, artifact_sha256, summary_json, created_seq "
+                "FROM diagnostic_sidecar WHERE diag_id = ?",
+                (diag_id,)).fetchone()
+            expected_tuple = (
+                study_id, run_id, design_id, hypothesis_id, hypothesis_version,
+                source_split, artifact_sha256, summary_json,
+            )
+            if existing is not None:
+                if tuple(existing[:8]) != expected_tuple:
+                    raise ProtocolError(f"相同 diag_id 对应不同诊断侧车内容: {diag_id}")
+                return {
+                    "diag_id": diag_id,
+                    "study_id": existing[0],
+                    "run_id": existing[1],
+                    "design_id": existing[2],
+                    "hypothesis_id": existing[3],
+                    "hypothesis_version": existing[4],
+                    "source_split": existing[5],
+                    "artifact_sha256": existing[6],
+                    "summary": json.loads(existing[7]),
+                    "created_seq": existing[8],
+                    "status": "duplicate",
+                }
+            created_seq = self._store.event_cursor()
+            self._store._conn.execute(
+                "INSERT OR IGNORE INTO diagnostic_sidecar("
+                "diag_id, study_id, run_id, design_id, hypothesis_id, "
+                "hypothesis_version, source_split, artifact_sha256, summary_json, created_seq"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (diag_id, study_id, run_id, design_id, hypothesis_id,
+                 hypothesis_version, source_split, artifact_sha256,
+                 summary_json, created_seq),
+            )
+            return {
+                "diag_id": diag_id,
+                "study_id": study_id,
+                "run_id": run_id,
+                "design_id": design_id,
+                "hypothesis_id": hypothesis_id,
+                "hypothesis_version": hypothesis_version,
+                "source_split": source_split,
+                "artifact_sha256": artifact_sha256,
+                "summary": clean_summary,
+                "created_seq": created_seq,
+                "status": "recorded",
+            }
+
+        return self._store._transaction(_do)
+
+
+class LineageSidecarWriter:
+    """Narrow capability writer for non-event lineage_sidecar rows."""
+
+    def __init__(self, store, token):
+        if token is not _CAPABILITY:
+            raise ProtocolError("LineageSidecarWriter 只能由 ResearchStore 签发")
+        self._store = store
+
+    def add_edge(self, *, study_id, source_kind, source_id, relation,
+                 target_kind, target_id, metadata=None):
+        if self._store._readonly:
+            raise ProtocolError("只读 ResearchStore 禁止写入")
+        for label, val in (("study_id", study_id), ("source_kind", source_kind),
+                           ("source_id", source_id), ("target_kind", target_kind),
+                           ("target_id", target_id)):
+            if not isinstance(val, str) or not val.strip():
+                raise ProtocolError(f"lineage_sidecar {label} 必须是非空字符串")
+        if relation not in ALLOWED_LINEAGE_RELATIONS:
+            raise ProtocolError(f"lineage_sidecar relation 不合法: {relation!r}")
+        if metadata is None:
+            metadata = {}
+        if not isinstance(metadata, dict):
+            raise ProtocolError("lineage_sidecar metadata 必须是字典")
+        clean_metadata = _sanitize_sidecar_obj(metadata, validate_text=True)
+        metadata_json = json.dumps(clean_metadata, ensure_ascii=False, sort_keys=True)
+        edge_id = "EDGE-" + digest({
+            "study_id": study_id,
+            "source_kind": source_kind,
+            "source_id": source_id,
+            "relation": relation,
+            "target_kind": target_kind,
+            "target_id": target_id,
+        })[:20]
+
+        def _do():
+            if self._store.get("study", study_id) is None:
+                raise ProtocolError(f"study 不存在: {study_id}")
+            existing = self._store._conn.execute(
+                "SELECT study_id, source_kind, source_id, relation, target_kind, "
+                "target_id, metadata_json, created_seq "
+                "FROM lineage_sidecar WHERE edge_id = ?",
+                (edge_id,)).fetchone()
+            expected_tuple = (
+                study_id, source_kind, source_id, relation,
+                target_kind, target_id, metadata_json,
+            )
+            if existing is not None:
+                if tuple(existing[:7]) != expected_tuple:
+                    raise ProtocolError(f"相同 edge_id 对应不同谱系边内容: {edge_id}")
+                return {
+                    "edge_id": edge_id,
+                    "study_id": existing[0],
+                    "source_kind": existing[1],
+                    "source_id": existing[2],
+                    "relation": existing[3],
+                    "target_kind": existing[4],
+                    "target_id": existing[5],
+                    "metadata": json.loads(existing[6]),
+                    "created_seq": existing[7],
+                    "status": "duplicate",
+                }
+            created_seq = self._store.event_cursor()
+            self._store._conn.execute(
+                "INSERT OR IGNORE INTO lineage_sidecar("
+                "edge_id, study_id, source_kind, source_id, relation, "
+                "target_kind, target_id, metadata_json, created_seq"
+                ") VALUES(?,?,?,?,?,?,?,?,?)",
+                (edge_id, study_id, source_kind, source_id, relation,
+                 target_kind, target_id, metadata_json, created_seq),
+            )
+            return {
+                "edge_id": edge_id,
+                "study_id": study_id,
+                "source_kind": source_kind,
+                "source_id": source_id,
+                "relation": relation,
+                "target_kind": target_kind,
+                "target_id": target_id,
+                "metadata": clean_metadata,
+                "created_seq": created_seq,
+                "status": "recorded",
+            }
+
+        return self._store._transaction(_do)
+
+
+class FailureModeWriter:
+    """Narrow capability writer for non-event failure_mode_ledger rows."""
+
+    def __init__(self, store, token):
+        if token is not _CAPABILITY:
+            raise ProtocolError("FailureModeWriter 只能由 ResearchStore 签发")
+        self._store = store
+
+    def record(self, *, study_id, hypothesis_id, hypothesis_version,
+               design_id=None, revision_id=None, source_split,
+               failure_kind, signature_hash=None, signature_payload=None,
+               pattern, evidence_refs=(), diagnostic_refs=(), scope=None):
+        if self._store._readonly:
+            raise ProtocolError("只读 ResearchStore 禁止写入")
+        if not isinstance(study_id, str) or not study_id.strip():
+            raise ProtocolError("failure_mode_ledger study_id 必须是非空字符串")
+        if not isinstance(hypothesis_id, str) or not hypothesis_id.strip():
+            raise ProtocolError("failure_mode_ledger hypothesis_id 必须是非空字符串")
+        if type(hypothesis_version) is not int or hypothesis_version < 1:
+            raise ProtocolError("failure_mode_ledger hypothesis_version 必须是正整数")
+        if design_id is not None and (not isinstance(design_id, str) or not design_id.strip()):
+            raise ProtocolError("failure_mode_ledger design_id 必须是非空字符串或 None")
+        if revision_id is not None and (not isinstance(revision_id, str) or not revision_id.strip()):
+            raise ProtocolError("failure_mode_ledger revision_id 必须是非空字符串或 None")
+        if failure_kind not in ALLOWED_FAILURE_KINDS:
+            raise ProtocolError(f"failure_mode_ledger failure_kind 不合法: {failure_kind!r}")
+        _validate_sidecar_split(source_split, scope=scope)
+        if not isinstance(pattern, dict):
+            raise ProtocolError("failure_mode_ledger pattern 必须是字典")
+        clean_pattern = _sanitize_sidecar_obj(pattern, validate_text=True)
+        clean_ev_refs = []
+        for item in (evidence_refs or ()):
+            if not isinstance(item, str) or not item.strip():
+                raise ProtocolError("failure_mode_ledger evidence_refs 元素必须是非空字符串")
+            _validate_sidecar_text_value(item)
+            clean_ev_refs.append(item.strip()[:120])
+        clean_diag_refs = []
+        for item in (diagnostic_refs or ()):
+            if not isinstance(item, str) or not item.strip():
+                raise ProtocolError("failure_mode_ledger diagnostic_refs 元素必须是非空字符串")
+            _validate_sidecar_text_value(item)
+            clean_diag_refs.append(item.strip()[:120])
+        if signature_hash is not None:
+            if not isinstance(signature_hash, str) or not signature_hash.strip():
+                raise ProtocolError("failure_mode_ledger signature_hash 必须是非空字符串")
+            sig_hash = signature_hash.strip()
+        else:
+            sig_src = (
+                _sanitize_sidecar_obj(signature_payload, validate_text=True)
+                if signature_payload is not None
+                else {
+                    "config_sig": clean_pattern.get("config_signature"),
+                    "failure_kind": failure_kind,
+                    "top_feature_index": clean_pattern.get("top_feature_index"),
+                    "error_type": clean_pattern.get("error_type"),
+                }
+            )
+            sig_hash = digest(sig_src)
+        pattern_id = "PAT-" + digest({
+            "study_id": study_id,
+            "hypothesis_id": hypothesis_id,
+            "hypothesis_version": hypothesis_version,
+            "design_id": design_id,
+            "revision_id": revision_id,
+            "failure_kind": failure_kind,
+            "source_split": source_split,
+        })[:20]
+        pattern_json = json.dumps(clean_pattern, ensure_ascii=False, sort_keys=True)
+        ev_refs_json = json.dumps(clean_ev_refs, ensure_ascii=False, sort_keys=True)
+        diag_refs_json = json.dumps(clean_diag_refs, ensure_ascii=False, sort_keys=True)
+
+        def _do():
+            if self._store.get("study", study_id) is None:
+                raise ProtocolError(f"study 不存在: {study_id}")
+            existing = self._store._conn.execute(
+                "SELECT study_id, hypothesis_id, hypothesis_version, design_id, "
+                "revision_id, source_split, failure_kind, signature_hash, "
+                "pattern_json, evidence_refs_json, diagnostic_refs_json, created_seq "
+                "FROM failure_mode_ledger WHERE pattern_id = ?",
+                (pattern_id,)).fetchone()
+            expected_tuple = (
+                study_id, hypothesis_id, hypothesis_version, design_id,
+                revision_id, source_split, failure_kind, sig_hash,
+                pattern_json, ev_refs_json, diag_refs_json,
+            )
+            if existing is not None:
+                if tuple(existing[:11]) != expected_tuple:
+                    raise ProtocolError(f"相同 pattern_id 对应不同失败模式内容: {pattern_id}")
+                return {
+                    "pattern_id": pattern_id,
+                    "study_id": existing[0],
+                    "hypothesis_id": existing[1],
+                    "hypothesis_version": existing[2],
+                    "design_id": existing[3],
+                    "revision_id": existing[4],
+                    "source_split": existing[5],
+                    "failure_kind": existing[6],
+                    "signature_hash": existing[7],
+                    "pattern": json.loads(existing[8]),
+                    "evidence_refs": json.loads(existing[9]),
+                    "diagnostic_refs": json.loads(existing[10]),
+                    "created_seq": existing[11],
+                    "status": "duplicate",
+                }
+            created_seq = self._store.event_cursor()
+            self._store._conn.execute(
+                "INSERT OR IGNORE INTO failure_mode_ledger("
+                "pattern_id, study_id, hypothesis_id, hypothesis_version, "
+                "design_id, revision_id, source_split, failure_kind, "
+                "signature_hash, pattern_json, evidence_refs_json, "
+                "diagnostic_refs_json, created_seq"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pattern_id, study_id, hypothesis_id, hypothesis_version,
+                 design_id, revision_id, source_split, failure_kind,
+                 sig_hash, pattern_json, ev_refs_json, diag_refs_json,
+                 created_seq),
+            )
+            return {
+                "pattern_id": pattern_id,
+                "study_id": study_id,
+                "hypothesis_id": hypothesis_id,
+                "hypothesis_version": hypothesis_version,
+                "design_id": design_id,
+                "revision_id": revision_id,
+                "source_split": source_split,
+                "failure_kind": failure_kind,
+                "signature_hash": sig_hash,
+                "pattern": clean_pattern,
+                "evidence_refs": clean_ev_refs,
+                "diagnostic_refs": clean_diag_refs,
+                "created_seq": created_seq,
+                "status": "recorded",
+            }
+
+        return self._store._transaction(_do)
 
 
 def _signed_claim_from_evidence(study_id, decision_id, decision, observations,
@@ -303,6 +751,9 @@ class ResearchStore:
         self.observations = ObservationWriter(self, _CAPABILITY)
         self.runs = RunWriter(self, _CAPABILITY)
         self.claims = ClaimWriter(self, _CAPABILITY)
+        self.diagnostic_sidecars = DiagnosticSidecarWriter(self, _CAPABILITY)
+        self.lineage = LineageSidecarWriter(self, _CAPABILITY)
+        self.failure_modes = FailureModeWriter(self, _CAPABILITY)
 
     def close(self):
         self._conn.close()
@@ -1476,6 +1927,99 @@ class ResearchStore:
             "SELECT entity_id FROM snapshots WHERE kind = ? ORDER BY updated_seq, entity_id",
             (kind,)).fetchall()
         return [{"entity_id": row[0], **self.get(kind, row[0])} for row in rows]
+
+    def _has_table(self, table_name):
+        return self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table_name,)).fetchone() is not None
+
+    def list_diagnostic_sidecars(self, study_id=None):
+        """Read-only list of diagnostic_sidecar rows; returns [] on unmigrated v2 DBs."""
+        if not self._has_table("diagnostic_sidecar"):
+            return []
+        if study_id is not None:
+            rows = self._conn.execute(
+                "SELECT diag_id, study_id, run_id, design_id, hypothesis_id, "
+                "hypothesis_version, source_split, artifact_sha256, summary_json, created_seq "
+                "FROM diagnostic_sidecar WHERE study_id = ? ORDER BY created_seq, diag_id",
+                (study_id,)).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT diag_id, study_id, run_id, design_id, hypothesis_id, "
+                "hypothesis_version, source_split, artifact_sha256, summary_json, created_seq "
+                "FROM diagnostic_sidecar ORDER BY created_seq, diag_id").fetchall()
+        return [{
+            "diag_id": r[0],
+            "study_id": r[1],
+            "run_id": r[2],
+            "design_id": r[3],
+            "hypothesis_id": r[4],
+            "hypothesis_version": r[5],
+            "source_split": r[6],
+            "artifact_sha256": r[7],
+            "summary": json.loads(r[8]),
+            "created_seq": r[9],
+        } for r in rows]
+
+    def list_lineage_edges(self, study_id=None):
+        """Read-only list of lineage_sidecar rows; returns [] on unmigrated v2 DBs."""
+        if not self._has_table("lineage_sidecar"):
+            return []
+        if study_id is not None:
+            rows = self._conn.execute(
+                "SELECT edge_id, study_id, source_kind, source_id, relation, "
+                "target_kind, target_id, metadata_json, created_seq "
+                "FROM lineage_sidecar WHERE study_id = ? ORDER BY created_seq, edge_id",
+                (study_id,)).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT edge_id, study_id, source_kind, source_id, relation, "
+                "target_kind, target_id, metadata_json, created_seq "
+                "FROM lineage_sidecar ORDER BY created_seq, edge_id").fetchall()
+        return [{
+            "edge_id": r[0],
+            "study_id": r[1],
+            "source_kind": r[2],
+            "source_id": r[3],
+            "relation": r[4],
+            "target_kind": r[5],
+            "target_id": r[6],
+            "metadata": json.loads(r[7]),
+            "created_seq": r[8],
+        } for r in rows]
+
+    def list_failure_modes(self, study_id=None):
+        """Read-only list of failure_mode_ledger rows; returns [] on unmigrated v2 DBs."""
+        if not self._has_table("failure_mode_ledger"):
+            return []
+        if study_id is not None:
+            rows = self._conn.execute(
+                "SELECT pattern_id, study_id, hypothesis_id, hypothesis_version, "
+                "design_id, revision_id, source_split, failure_kind, signature_hash, "
+                "pattern_json, evidence_refs_json, diagnostic_refs_json, created_seq "
+                "FROM failure_mode_ledger WHERE study_id = ? ORDER BY created_seq, pattern_id",
+                (study_id,)).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT pattern_id, study_id, hypothesis_id, hypothesis_version, "
+                "design_id, revision_id, source_split, failure_kind, signature_hash, "
+                "pattern_json, evidence_refs_json, diagnostic_refs_json, created_seq "
+                "FROM failure_mode_ledger ORDER BY created_seq, pattern_id").fetchall()
+        return [{
+            "pattern_id": r[0],
+            "study_id": r[1],
+            "hypothesis_id": r[2],
+            "hypothesis_version": r[3],
+            "design_id": r[4],
+            "revision_id": r[5],
+            "source_split": r[6],
+            "failure_kind": r[7],
+            "signature_hash": r[8],
+            "pattern": json.loads(r[9]),
+            "evidence_refs": json.loads(r[10]),
+            "diagnostic_refs": json.loads(r[11]),
+            "created_seq": r[12],
+        } for r in rows]
 
     def verify(self):
         """校验事件链，并确认快照和 study 版本可由事件精确重放。"""
