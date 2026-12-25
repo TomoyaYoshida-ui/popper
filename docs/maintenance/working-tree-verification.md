@@ -163,16 +163,15 @@
 ## 2026-12-25：M6（Leap 3）活科学声明编译器前端工作台验收
 
 **实现范围**（分支 `autopilot`，基于 `2a969aa`）：
-- 前端拆解：`frontend/src/components/LoopView.tsx`（1012 → 264 行）拆分为 `StudyOverviewCard.tsx`、`StudyEvolutionDag.tsx`、`DiagnosticsPanel.tsx`、`ClaimCompilerWorkbench.tsx`、`ProofBundlePanel.tsx`、`BenchmarkPanel.tsx`，严守 `?mode=ro` 只读边界。
-- 活声明编译与失效门禁：`evidence_binding.py`（`in_progress_live`）、`claim_projection.py`、`manuscript_gate.py`、`bound_manuscript.py`、`workbench_drafts.py`、`readout.py`、`events.py`、`http_routes.py`、`delivery_routes.py`、`deliverables.py`、`server.py`、`mcp_server.py`、`materialize.py`。
-- 演化图谱与 Proof Bundle v2：`proof_bundle.py`（`popper.proof-bundle/v2` + `v1` 默认兼容）、`cli.py` 与前端一键导出/验真面板。
+- 前端将 `frontend/src/components/LoopView.tsx`（1012 → 264 行）拆解为 `StudyOverviewCard.tsx`、`StudyEvolutionDag.tsx`、`DiagnosticsPanel.tsx`、`ClaimCompilerWorkbench.tsx`、`ProofBundlePanel.tsx`、`BenchmarkPanel.tsx`，严守 `?mode=ro` 只读观察者边界，在线试编译复用无状态零写入路由 `POST /api/v1/research/<study_id>/compile-preview`。
+- 后端打通 `evidence_binding.py`（`in_progress_live`）、`claim_projection.py`、`bound_manuscript.py`、`manuscript_gate.py`、`workbench_drafts.py`、`readout.py`、`events.py`、`proof_bundle.py`（新增 `popper.proof-bundle/v2` 并保持 `v1` 默认兼容）与 HTTP/MCP/CLI 路由，支持点击数字下钻 `OBS-*`/`REV-*`/`DIAG-*`/`LIT-*`/`FT-*` 与上游变更实时失效状态机。
 
 | 命令 / 套件 | 结果 |
 |---|---|
-| 前端构建 `cd frontend && npm run build` | 退出码 `0`（`1181 modules transformed`）。 |
-| 前端全量 `cd frontend && npm test`（独立复跑） | **28 files / 184 tests passed**（**0 failed**，9.08s）。 |
-| 后端全量 `python -m pytest -q --tb=line` | **2081 passed**, **33 skipped**, 764 subtests passed（**0 failed**, 0 warnings）。 |
-| 独立复跑 M6 新增后端 3 测试文件（`test_living_claim_compiler` / `test_proof_bundle_v2_and_http` / `test_challenger_m6_probes`） | **23 passed**（**0 failed**，71.7s）。 |
+| 前端构建 `cd frontend && npm run build` | 退出码 `0`（`1181 modules transformed`，`33.73s`）。 |
+| 独立复跑前端全量 `cd frontend && npm test`（vitest run） | **28 files / 184 tests passed**（**0 failed**，9.08s）。 |
+| 后端全量 `python -m pytest -q --tb=line` | **2081 passed**, **33 skipped**, 764 subtests passed（**0 failed**，0 warnings）。 |
+| 独立复跑 M6 新增 3 后端测试文件（`test_living_claim_compiler` / `test_proof_bundle_v2_and_http` / `test_challenger_m6_probes`） | **23 passed**（**0 failed**，71.7s；含 10/10 对抗探针）。 |
 
 
 
