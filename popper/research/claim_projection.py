@@ -317,3 +317,84 @@ def _with_sentence(result, observations=None, repeat_values=None, split_confirma
 
 def claim_verdict(claim):
     return SCIENTIFIC_LABELS[claim['scientific_status']]
+
+
+LIVENESS_STATES = (
+    "integrity_locked",
+    "invalidated_refuted",
+    "invalidated_inconclusive",
+    "stale_superseded",
+    "in_progress_dev",
+    "valid",
+)
+
+
+def _is_finite_num(value) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def extract_claim_numeric_values(claim: dict) -> list[float]:
+    """Collect finite numeric fields from a projected claim for gate checks."""
+    if not isinstance(claim, dict):
+        return []
+    values: list[float] = []
+
+    def _add(val):
+        if _is_finite_num(val):
+            fval = float(val)
+            if fval not in values:
+                values.append(fval)
+
+    for field in (
+        "effect_value",
+        "oriented_delta",
+        "threshold",
+        "min_meaningful_effect",
+        "dev_baseline",
+        "dev_candidate",
+        "confirmation_baseline",
+        "confirmation_candidate",
+    ):
+        _add(claim.get(field))
+    ci95 = claim.get("ci95")
+    if isinstance(ci95, (list, tuple)) and len(ci95) == 2:
+        _add(ci95[0])
+        _add(ci95[1])
+    for item in claim.get("slice_effects") or ():
+        if isinstance(item, dict):
+            _add(item.get("oriented_delta"))
+    return values
+
+
+def compute_claim_liveness(
+    claim: dict,
+    *,
+    integrity_ok: bool = True,
+    is_stale: bool = False,
+    execution_failed: bool = False,
+    judgment_state: str | None = None,
+) -> str:
+    """Compute deterministic liveness state for a projected Claim."""
+    if not integrity_ok:
+        return "integrity_locked"
+    sci = claim.get("scientific_status")
+    status = claim.get("status")
+    jstate = judgment_state or sci
+    if (
+        execution_failed
+        or jstate == "refuted"
+        or sci == "refuted"
+        or status in {
+            "not_supported_in_scope",
+            "boundary_not_supported_in_scope",
+            "contradicted_in_scope",
+        }
+    ):
+        return "invalidated_refuted"
+    if jstate == "inconclusive" or sci == "inconclusive":
+        return "invalidated_inconclusive"
+    if is_stale:
+        return "stale_superseded"
+    if sci == "supported":
+        return "valid"
+    return "invalidated_inconclusive"

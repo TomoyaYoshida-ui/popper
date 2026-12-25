@@ -30,7 +30,8 @@ class Materializer:
 
     # -- 稿件模板 -----------------------------------------------------------
     def materialize(self, manuscript_json, out_dir, template="md", disclosure="nature",
-                    *, known_ids=(), enforce_writing_gate=True):
+                    *, known_ids=(), enforce_writing_gate=True,
+                    authoritative_values=None, liveness_by_id=None):
         if isinstance(manuscript_json, list):
             raise ProtocolError("单次仅处理一篇稿件，不支持批量生成")
         if not isinstance(manuscript_json, dict):
@@ -43,7 +44,12 @@ class Materializer:
         gate = None
         if enforce_writing_gate:
             from .research.manuscript_gate import enforce_manuscript_writing
-            gate = enforce_manuscript_writing(manuscript_json, known_ids=known_ids)
+            gate = enforce_manuscript_writing(
+                manuscript_json,
+                known_ids=known_ids,
+                authoritative_values=authoritative_values,
+                liveness_by_id=liveness_by_id,
+            )
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         title = str(manuscript_json.get("title") or "Untitled")

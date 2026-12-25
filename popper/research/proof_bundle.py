@@ -30,6 +30,15 @@ from ..eventlog import GENESIS_HASH, verify_hash_chain
 from ..identity import EntityKind, content_id
 from ..storage import SQLiteStorageAdapter
 from .claim_projection import SCIENTIFIC_LABELS, project_claim
+from .diagnostics import (
+    DIAG_SCHEMA,
+    _ABS_VALUE_START_RE,
+    _UNC_PATH_RE,
+    _UNIX_ABS_PATH_RE,
+    _WIN_ABS_PATH_RE,
+    _validate_loaded_diagnostic,
+    load_diagnostics,
+)
 from .judgment import derive as derive_judgment, interval_verdict
 from .manuscript_gate import (
     load_known_manuscript_ids,
@@ -43,6 +52,8 @@ MAX_BUNDLE_MEMBERS = 2048
 MAX_BUNDLE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 BUNDLE_SCHEMA_VERSION = "popper.proof-bundle/v1"
 VERIFICATION_LEVEL = "research_proof_bundle/v1"
+BUNDLE_SCHEMA_VERSION_V2 = "popper.proof-bundle/v2"
+VERIFICATION_LEVEL_V2 = "research_proof_bundle/v2"
 
 _FORBIDDEN_FILENAMES = frozenset({
     "holdout-seal.json",
@@ -55,6 +66,9 @@ _FORBIDDEN_JSON_KEYS = frozenset({
     "holdout_labels",
     "holdout_ids",
     "oracle_private",
+    "test_labels",
+    "hidden_truth",
+    "ground_truth",
     "popper_api_key",
 })
 _REPARSE_ATTRIBUTE = 0x400
@@ -116,6 +130,46 @@ def _contains_forbidden_keys(obj: Any) -> str | None:
             if found is not None:
                 return found
     return None
+
+
+def _contains_host_abs_path(obj: Any) -> str | None:
+    if isinstance(obj, dict):
+        for value in obj.values():
+            found = _contains_host_abs_path(value)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _contains_host_abs_path(item)
+            if found is not None:
+                return found
+    elif isinstance(obj, str):
+        if _ABS_VALUE_START_RE.search(obj):
+            return obj
+    return None
+
+
+def _scrub_host_abs_paths(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _scrub_host_abs_paths(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_scrub_host_abs_paths(item) for item in obj]
+    if isinstance(obj, str):
+        cleaned = _WIN_ABS_PATH_RE.sub("<path>", obj)
+        cleaned = _UNC_PATH_RE.sub("<path>", cleaned)
+        cleaned = _UNIX_ABS_PATH_RE.sub("<path>", cleaned)
+        if _ABS_VALUE_START_RE.search(cleaned):
+            return "<path>"
+        return cleaned
+    return obj
+
+
+def _assert_safe_json_content(obj: Any, label: str, *, check_paths: bool = True) -> None:
+    forbidden = _contains_forbidden_keys(obj)
+    if forbidden is not None:
+        raise ProtocolError(f"{label} 包含禁止导出字段: {forbidden}")
+    if check_paths and _contains_host_abs_path(obj) is not None:
+        raise ProtocolError(f"{label} 包含宿主绝对路径")
 
 
 def _compute_study_outcome(
@@ -403,10 +457,13 @@ def compile_proof_bundle(
     format: Literal["zip", "dir"] = "zip",
     manuscript_json: Path | str | None = None,
     signing_private_key_pem: str | None = None,
+    bundle_version: Literal["v1", "v2"] = "v1",
 ) -> dict[str, Any]:
     """Compile a Study run_dir into a portable, tamper-evident Proof Bundle."""
     if format not in {"zip", "dir"}:
         raise ProtocolError("Proof Bundle format 必须是 'zip' 或 'dir'")
+    if bundle_version not in {"v1", "v2"}:
+        raise ProtocolError("Proof Bundle bundle_version 必须是 'v1' 或 'v2'")
 
     run_path = Path(run_dir).resolve()
     manifest_path = run_path / "research.json"
@@ -582,7 +639,35 @@ def compile_proof_bundle(
                 for r in runs
                 if isinstance(r.get("revision_id"), str) and r["revision_id"]
             ]
+            diagnostic_sidecar: list[dict[str, Any]] = []
+            lineage_sidecar: list[dict[str, Any]] = []
+            failure_mode_ledger: list[dict[str, Any]] = []
+            if bundle_version == "v2":
+                diagnostic_sidecar = store.list_diagnostic_sidecars(study_id)
+                lineage_sidecar = store.list_lineage_edges(study_id)
+                failure_mode_ledger = store.list_failure_modes(study_id)
+                for edge in lineage_sidecar:
+                    src_id = edge.get("source_id")
+                    tgt_id = edge.get("target_id")
+                    if (
+                        isinstance(src_id, str)
+                        and src_id.startswith("REV-")
+                        and (edge.get("source_kind") == "code_revision" or len(src_id) == 28)
+                    ):
+                        pending_revs.append(src_id)
+                    if (
+                        isinstance(tgt_id, str)
+                        and tgt_id.startswith("REV-")
+                        and (edge.get("target_kind") == "code_revision" or len(tgt_id) == 28)
+                    ):
+                        pending_revs.append(tgt_id)
+                for fm in failure_mode_ledger:
+                    rev_id = fm.get("revision_id")
+                    if isinstance(rev_id, str) and rev_id.startswith("REV-"):
+                        pending_revs.append(rev_id)
+
             seen_revs: set[str] = set()
+            revision_manifests: dict[str, dict[str, Any]] = {}
             while pending_revs:
                 rev_id = pending_revs.pop(0)
                 if rev_id in seen_revs:
@@ -591,6 +676,7 @@ def compile_proof_bundle(
                 rev_root = _locate_revision_root(run_path, project, rev_id)
                 rev_store = RevisionStore(rev_root)
                 rev_manifest = rev_store.verify(rev_id)
+                revision_manifests[rev_id] = rev_manifest
                 rev_dir = rev_root / rev_id
                 file_hashes[f"revisions/{rev_id}/revision.json"] = copy_member(
                     f"revisions/{rev_id}/revision.json", rev_dir / "revision.json"
@@ -742,9 +828,9 @@ def compile_proof_bundle(
                 "split_confirmation": split_confirmation,
                 "claims": projected_claims,
             }
-            forbidden = _contains_forbidden_keys(compiled_claims_doc)
-            if forbidden is not None:
-                raise ProtocolError(f"compiled-claims.json 包含禁止导出字段: {forbidden}")
+            _assert_safe_json_content(
+                compiled_claims_doc, "claims/compiled-claims.json", check_paths=True
+            )
             file_hashes["claims/compiled-claims.json"] = add_json_member(
                 "claims/compiled-claims.json", compiled_claims_doc
             )
@@ -760,31 +846,116 @@ def compile_proof_bundle(
                     ms_data = manuscript_json
                 else:
                     raise ProtocolError("manuscript_json 必须是文件路径或 JSON 对象")
-                known_ids = tuple(
-                    dict.fromkeys([
-                        *[o["entity_id"] for o in observations],
-                        *load_known_manuscript_ids(project, run_dirs=(run_path,)),
-                    ])
+                from . import manuscript_gate as _mg
+
+                if hasattr(_mg, "load_known_manuscript_context"):
+                    ctx = _mg.load_known_manuscript_context(project, run_dirs=(run_path,))
+                    known_ids = tuple(
+                        dict.fromkeys([
+                            *[o["entity_id"] for o in observations],
+                            *ctx["known_ids"],
+                        ])
+                    )
+                    gate = _mg.validate_manuscript_writing(
+                        manuscript_body_text(ms_data),
+                        known_ids=known_ids,
+                        authoritative_values=ctx.get("authoritative_values"),
+                        liveness_by_id=ctx.get("liveness_by_id"),
+                    )
+                else:
+                    known_ids = tuple(
+                        dict.fromkeys([
+                            *[o["entity_id"] for o in observations],
+                            *load_known_manuscript_ids(project, run_dirs=(run_path,)),
+                        ])
+                    )
+                    gate = validate_manuscript_writing(
+                        manuscript_body_text(ms_data), known_ids=known_ids
+                    )
+                manuscript_gate_doc = {
+                    "schema_version": "1.0",
+                    "manuscript_sha256": digest(ms_data),
+                    **gate,
+                }
+                _assert_safe_json_content(
+                    manuscript_gate_doc, "claims/manuscript-gate.json", check_paths=True
                 )
-                gate = validate_manuscript_writing(manuscript_body_text(ms_data), known_ids=known_ids)
                 file_hashes["claims/manuscript-gate.json"] = add_json_member(
                     "claims/manuscript-gate.json",
-                    {
-                        "schema_version": "1.0",
-                        "manuscript_sha256": digest(ms_data),
-                        **gate,
-                    },
+                    manuscript_gate_doc,
                 )
 
             multiplicity_audit = _extract_multiplicity_audit_from_records(runtime_records, decisions)
             if multiplicity_audit is not None:
-                forbidden = _contains_forbidden_keys(multiplicity_audit)
-                if forbidden is not None:
-                    raise ProtocolError(f"multiplicity-audit.json 包含禁止导出字段: {forbidden}")
+                _assert_safe_json_content(
+                    multiplicity_audit, "claims/multiplicity-audit.json", check_paths=True
+                )
                 file_hashes["claims/multiplicity-audit.json"] = add_json_member(
                     "claims/multiplicity-audit.json",
                     multiplicity_audit,
                 )
+
+            sidecar_summary: dict[str, int] | None = None
+            if bundle_version == "v2":
+                bundled_diags = [
+                    d
+                    for d in load_diagnostics(run_path)
+                    if d.get("study_id") in (None, study_id)
+                ]
+                for diag in bundled_diags:
+                    diag_rel = f"diagnostics/{diag['diag_id']}.json"
+                    _assert_safe_json_content(diag, diag_rel, check_paths=True)
+                    file_hashes[diag_rel] = copy_member(
+                        diag_rel, run_path / "diagnostics" / f"{diag['diag_id']}.json"
+                    )
+
+                evolution_sidecar_doc = {
+                    "schema_version": "1.0",
+                    "study_id": study_id,
+                    "diagnostic_sidecar": diagnostic_sidecar,
+                    "lineage_sidecar": lineage_sidecar,
+                    "failure_mode_ledger": failure_mode_ledger,
+                }
+                _assert_safe_json_content(
+                    evolution_sidecar_doc,
+                    "sidecars/evolution-sidecar.json",
+                    check_paths=True,
+                )
+                file_hashes["sidecars/evolution-sidecar.json"] = add_json_member(
+                    "sidecars/evolution-sidecar.json", evolution_sidecar_doc
+                )
+
+                from . import evidence_binding as _eb
+
+                compile_from_bundle = getattr(_eb, "compile_live_evidence_from_bundle", None)
+                if compile_from_bundle is None:
+                    raise ProtocolError(
+                        "缺少 compile_live_evidence_from_bundle 接口，无法编译 v2 Proof Bundle"
+                    )
+                live_state = compile_from_bundle(
+                    sqlite_dest_path,
+                    research_manifest,
+                    bundled_diags,
+                    revision_manifests,
+                )
+                live_state = _scrub_host_abs_paths(live_state)
+                _assert_safe_json_content(
+                    live_state, "claims/live-compiler-state.json", check_paths=True
+                )
+                file_hashes["claims/live-compiler-state.json"] = add_json_member(
+                    "claims/live-compiler-state.json", live_state
+                )
+
+                diag_ids_union = {
+                    d["diag_id"] for d in bundled_diags if isinstance(d.get("diag_id"), str)
+                } | {
+                    s["diag_id"] for s in diagnostic_sidecar if isinstance(s.get("diag_id"), str)
+                }
+                sidecar_summary = {
+                    "diagnostic_count": len(diag_ids_union),
+                    "lineage_edge_count": len(lineage_sidecar),
+                    "failure_mode_count": len(failure_mode_ledger),
+                }
 
             # 7. Root manifest & optional signature
             study_outcome = _compute_study_outcome(study["status"], runs, claims)
@@ -811,9 +982,15 @@ def compile_proof_bundle(
             if ms_manifest_sha is not None:
                 data_provenance["multisource_manifest_sha256"] = ms_manifest_sha
             signed = signing_private_key_pem is not None
+            schema_version_out = (
+                BUNDLE_SCHEMA_VERSION_V2 if bundle_version == "v2" else BUNDLE_SCHEMA_VERSION
+            )
+            verification_level_out = (
+                VERIFICATION_LEVEL_V2 if bundle_version == "v2" else VERIFICATION_LEVEL
+            )
             manifest_body = {
-                "schema_version": BUNDLE_SCHEMA_VERSION,
-                "verification_level": VERIFICATION_LEVEL,
+                "schema_version": schema_version_out,
+                "verification_level": verification_level_out,
                 "study_id": study_id,
                 "family_id": research_manifest["family_id"],
                 "study_status": study["status"],
@@ -826,6 +1003,8 @@ def compile_proof_bundle(
                 "claims_summary": claims_summary,
                 "files": file_hashes,
             }
+            if bundle_version == "v2":
+                manifest_body["sidecar_summary"] = sidecar_summary
             bundle_sha256 = digest(manifest_body)
             proof_manifest = {**manifest_body, "bundle_sha256": bundle_sha256}
             add_json_member("proof-bundle.json", proof_manifest)
@@ -850,7 +1029,7 @@ def compile_proof_bundle(
                     raise ProtocolError("Proof Bundle 输出目录已存在，不能覆盖")
                 bundle_root.rename(target)
 
-            return {
+            compile_result: dict[str, Any] = {
                 "status": "compiled",
                 "format": format,
                 "output_path": str(target),
@@ -860,9 +1039,13 @@ def compile_proof_bundle(
                 "bundle_sha256": bundle_sha256,
                 "signed": signed,
                 "claim_count": len(claims_summary),
-                "verification_level": VERIFICATION_LEVEL,
+                "verification_level": verification_level_out,
+                "bundle_version": bundle_version,
                 "file_count": len(file_hashes),
             }
+            if sidecar_summary is not None:
+                compile_result["sidecar_summary"] = sidecar_summary
+            return compile_result
     finally:
         store.close()
 
@@ -1438,6 +1621,7 @@ def verify_proof_bundle(
 ) -> dict[str, Any]:
     """Verify a Proof Bundle offline without relying on host paths or holdout labels."""
     study_id = None
+    detected_level = VERIFICATION_LEVEL
     try:
         path = Path(bundle_path)
         with tempfile.TemporaryDirectory(prefix="popper-proof-verify-") as temp_dir:
@@ -1449,6 +1633,16 @@ def verify_proof_bundle(
             manifest = json.loads(entries["proof-bundle.json"].decode("utf-8"))
             if not isinstance(manifest, dict):
                 raise ProtocolError("proof-bundle.json 必须是 JSON 对象")
+            schema_ver = manifest.get("schema_version")
+            if schema_ver == BUNDLE_SCHEMA_VERSION:
+                is_v2 = False
+                detected_level = VERIFICATION_LEVEL
+            elif schema_ver == BUNDLE_SCHEMA_VERSION_V2:
+                is_v2 = True
+                detected_level = VERIFICATION_LEVEL_V2
+            else:
+                raise ProtocolError("proof-bundle.json schema_version 不受支持")
+
             required_keys = {
                 "schema_version",
                 "verification_level",
@@ -1465,11 +1659,11 @@ def verify_proof_bundle(
                 "files",
                 "bundle_sha256",
             }
+            if is_v2:
+                required_keys.add("sidecar_summary")
             if set(manifest) != required_keys:
                 raise ProtocolError("proof-bundle.json 缺少必需字段或含未声明字段")
-            if manifest.get("schema_version") != BUNDLE_SCHEMA_VERSION:
-                raise ProtocolError("proof-bundle.json schema_version 不受支持")
-            if manifest.get("verification_level") != VERIFICATION_LEVEL:
+            if manifest.get("verification_level") != detected_level:
                 raise ProtocolError("proof-bundle.json verification_level 不受支持")
             if manifest.get("holdout_labels_excluded") is not True:
                 raise ProtocolError("proof-bundle.json 必须声明 holdout_labels_excluded=true")
@@ -1504,21 +1698,28 @@ def verify_proof_bundle(
                 if _sha256_bytes(entries[rel_path]) != expected_sha:
                     raise ProtocolError(f"Proof Bundle 文件 SHA-256 不匹配: {rel_path}")
 
-            # 3. Holdout leakage checks
+            # 3. Holdout leakage & host-path checks
             for name in entries:
                 if PurePosixPath(name).name.casefold() in _FORBIDDEN_FILENAMES:
                     raise ProtocolError(f"Proof Bundle 泄露保留集敏感文件: {name}")
             if "intake/intake-commitments.json" not in files:
                 raise ProtocolError("Proof Bundle 缺少 intake/intake-commitments.json")
             for json_member in sorted(entries):
+                if not json_member.endswith(".json"):
+                    continue
+                is_claims_json = json_member.startswith("claims/")
+                is_v2_diag_or_sidecar = json_member.startswith(("diagnostics/", "sidecars/"))
                 if (
                     json_member.startswith(("intake/", "evaluations/", "comparisons/", "external-confirmation/"))
-                    or json_member in {"claims/compiled-claims.json", "claims/multiplicity-audit.json"}
-                ) and json_member.endswith(".json"):
+                    or is_claims_json
+                    or is_v2_diag_or_sidecar
+                ):
                     parsed_obj = json.loads(entries[json_member].decode("utf-8"))
                     forbidden_key = _contains_forbidden_keys(parsed_obj)
                     if forbidden_key is not None:
                         raise ProtocolError(f"{json_member} 泄露敏感字段: {forbidden_key}")
+                    if (is_claims_json or is_v2_diag_or_sidecar) and _contains_host_abs_path(parsed_obj) is not None:
+                        raise ProtocolError(f"{json_member} 包含宿主绝对路径")
             commitments = json.loads(entries["intake/intake-commitments.json"].decode("utf-8"))
             if not isinstance(commitments, dict):
                 raise ProtocolError("intake/intake-commitments.json 必须是 JSON 对象")
@@ -1843,6 +2044,7 @@ def verify_proof_bundle(
                     if files[rev_manifest_rel] != run.get("revision_manifest_sha256"):
                         raise ProtocolError(f"CodeRevision {rev_id} manifest SHA-256 与 Run 登记不一致")
 
+            revision_manifests_bundled: dict[str, dict[str, Any]] = {}
             for rev_id in bundled_revs:
                 rev_manifest_rel = f"revisions/{rev_id}/revision.json"
                 if rev_manifest_rel not in files:
@@ -1869,6 +2071,7 @@ def verify_proof_bundle(
                 }
                 if actual_code_files != declared_files:
                     raise ProtocolError(f"CodeRevision {rev_id} 代码文件集合或 SHA-256 不一致")
+                revision_manifests_bundled[rev_id] = rev_manifest
 
             expected_planner_audit = _compute_planner_audit(runtime_records)
             if manifest.get("planner_audit") != expected_planner_audit:
@@ -1905,10 +2108,130 @@ def verify_proof_bundle(
             elif expected_mult is not None:
                 raise ProtocolError("Proof Bundle 缺少 claims/multiplicity-audit.json")
 
+            v2_summary: dict[str, int] | None = None
+            if is_v2:
+                if "sidecars/evolution-sidecar.json" not in files:
+                    raise ProtocolError("v2 Proof Bundle 缺少 sidecars/evolution-sidecar.json")
+                if "claims/live-compiler-state.json" not in files:
+                    raise ProtocolError("v2 Proof Bundle 缺少 claims/live-compiler-state.json")
+
+                bundled_diags: list[dict[str, Any]] = []
+                for name in sorted(files):
+                    if not name.startswith("diagnostics/"):
+                        continue
+                    if not re.fullmatch(r"diagnostics/DIAG-[0-9a-f]{16}\.json", name):
+                        raise ProtocolError(f"v2 Proof Bundle 诊断文件命名不合法: {name}")
+                    stem = PurePosixPath(name).stem
+                    diag_raw = json.loads(entries[name].decode("utf-8"))
+                    valid_diag = _validate_loaded_diagnostic(diag_raw, stem)
+                    if valid_diag is None:
+                        raise ProtocolError(f"v2 Proof Bundle 诊断文件校验失败: {name}")
+                    if valid_diag.get("study_id") not in (None, study_id):
+                        raise ProtocolError(f"v2 Proof Bundle 诊断文件 study_id 不匹配: {name}")
+                    bundled_diags.append(valid_diag)
+                bundled_diags.sort(
+                    key=lambda item: (
+                        str(item.get("hypothesis_id", "")),
+                        int(item.get("hypothesis_version", 0))
+                        if type(item.get("hypothesis_version")) is int
+                        else 0,
+                        str(item.get("diag_id", "")),
+                    )
+                )
+
+                sidecar_doc = json.loads(
+                    entries["sidecars/evolution-sidecar.json"].decode("utf-8")
+                )
+                expected_sidecar_keys = {
+                    "schema_version",
+                    "study_id",
+                    "diagnostic_sidecar",
+                    "lineage_sidecar",
+                    "failure_mode_ledger",
+                }
+                if (
+                    not isinstance(sidecar_doc, dict)
+                    or set(sidecar_doc) != expected_sidecar_keys
+                    or sidecar_doc.get("schema_version") != "1.0"
+                    or sidecar_doc.get("study_id") != study_id
+                ):
+                    raise ProtocolError("sidecars/evolution-sidecar.json 结构或 study_id 不合法")
+
+                bundled_store = ResearchStore(
+                    work_root / "research" / "research.sqlite", readonly=True
+                )
+                try:
+                    expected_diag_sc = bundled_store.list_diagnostic_sidecars(study_id)
+                    expected_lineage_sc = bundled_store.list_lineage_edges(study_id)
+                    expected_fm_sc = bundled_store.list_failure_modes(study_id)
+                finally:
+                    bundled_store.close()
+
+                if sidecar_doc.get("diagnostic_sidecar") != expected_diag_sc:
+                    raise ProtocolError("evolution-sidecar.json diagnostic_sidecar 与研究库不一致")
+                if sidecar_doc.get("lineage_sidecar") != expected_lineage_sc:
+                    raise ProtocolError("evolution-sidecar.json lineage_sidecar 与研究库不一致")
+                if sidecar_doc.get("failure_mode_ledger") != expected_fm_sc:
+                    raise ProtocolError("evolution-sidecar.json failure_mode_ledger 与研究库不一致")
+
+                for edge in expected_lineage_sc:
+                    for kind_key, id_key in (("source_kind", "source_id"), ("target_kind", "target_id")):
+                        ref_id = edge.get(id_key)
+                        if (
+                            isinstance(ref_id, str)
+                            and ref_id.startswith("REV-")
+                            and (edge.get(kind_key) == "code_revision" or len(ref_id) == 28)
+                        ):
+                            if f"revisions/{ref_id}/revision.json" not in files:
+                                raise ProtocolError(
+                                    f"lineage_sidecar 引用的 CodeRevision 未打包: {ref_id}"
+                                )
+                for fm in expected_fm_sc:
+                    ref_id = fm.get("revision_id")
+                    if isinstance(ref_id, str) and ref_id.startswith("REV-"):
+                        if f"revisions/{ref_id}/revision.json" not in files:
+                            raise ProtocolError(
+                                f"failure_mode_ledger 引用的 CodeRevision 未打包: {ref_id}"
+                            )
+
+                diag_ids_union = {
+                    d["diag_id"] for d in bundled_diags if isinstance(d.get("diag_id"), str)
+                } | {
+                    s["diag_id"] for s in expected_diag_sc if isinstance(s.get("diag_id"), str)
+                }
+                v2_summary = {
+                    "diagnostic_count": len(diag_ids_union),
+                    "lineage_edge_count": len(expected_lineage_sc),
+                    "failure_mode_count": len(expected_fm_sc),
+                }
+                if manifest.get("sidecar_summary") != v2_summary:
+                    raise ProtocolError("proof-bundle.json sidecar_summary 与旁路表/诊断重算不一致")
+
+                recorded_live = json.loads(
+                    entries["claims/live-compiler-state.json"].decode("utf-8")
+                )
+                from . import evidence_binding as _eb
+
+                compile_from_bundle = getattr(_eb, "compile_live_evidence_from_bundle", None)
+                if compile_from_bundle is None:
+                    raise ProtocolError(
+                        "缺少 compile_live_evidence_from_bundle 接口，无法校验 v2 Proof Bundle"
+                    )
+                recomputed_live = _scrub_host_abs_paths(
+                    compile_from_bundle(
+                        work_root / "research" / "research.sqlite",
+                        research_manifest,
+                        bundled_diags,
+                        revision_manifests_bundled,
+                    )
+                )
+                if recorded_live != recomputed_live:
+                    raise ProtocolError("claims/live-compiler-state.json 离线重算不一致")
+
             result: dict[str, Any] = {
                 "ok": True,
                 "reason": "Proof Bundle 离线验证通过",
-                "verification_level": VERIFICATION_LEVEL,
+                "verification_level": detected_level,
                 "study_id": study_id,
                 "family_id": manifest["family_id"],
                 "study_status": manifest["study_status"],
@@ -1924,6 +2247,12 @@ def verify_proof_bundle(
                 "planner_audit": expected_planner_audit,
                 "claims_summary": expected_summary,
             }
+            if is_v2 and v2_summary is not None:
+                result["bundle_version"] = "v2"
+                result["diagnostic_count"] = v2_summary["diagnostic_count"]
+                result["lineage_edge_count"] = v2_summary["lineage_edge_count"]
+                result["failure_mode_count"] = v2_summary["failure_mode_count"]
+                result["sidecar_summary"] = v2_summary
             if sig_info is not None:
                 result["signature"] = sig_info
             if manuscript_gate is not None:
@@ -1945,16 +2274,18 @@ def verify_proof_bundle(
         return {
             "ok": False,
             "reason": str(error),
-            "verification_level": VERIFICATION_LEVEL,
+            "verification_level": detected_level,
             **({"study_id": study_id} if isinstance(study_id, str) and study_id else {}),
         }
 
 
 __all__ = [
     "BUNDLE_SCHEMA_VERSION",
+    "BUNDLE_SCHEMA_VERSION_V2",
     "MAX_BUNDLE_MEMBERS",
     "MAX_BUNDLE_UNCOMPRESSED_BYTES",
     "VERIFICATION_LEVEL",
+    "VERIFICATION_LEVEL_V2",
     "compile_proof_bundle",
     "verify_proof_bundle",
 ]

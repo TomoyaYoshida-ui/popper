@@ -1,4 +1,4 @@
-import type { ResearchClaim, ResearchRunState } from './api'
+import type { ClaimLivenessState, ResearchClaim, ResearchRunState } from './api'
 
 export type PopulationTransport = {
   column?: string | null
@@ -62,4 +62,87 @@ export function hypothesisStatusText(status: string, scientificStatus: string | 
 export function scientificClaimEffect(claim: ResearchClaim): string {
   const value = claim.effect_value ?? claim.oriented_delta
   return `${claim.effect_type ?? '旧描述性绝对差'} ${Number(value).toPrecision(5)} ${claim.effect_unit ?? claim.metric}`
+}
+
+export type LivenessBadgeInfo = {
+  state: ClaimLivenessState
+  label: string
+  tone: 'valid' | 'dev' | 'stale' | 'invalidated'
+  isValidConclusion: boolean
+  isBlocked: boolean
+}
+
+const LIVENESS_META: Record<ClaimLivenessState, LivenessBadgeInfo> = {
+  valid: {
+    state: 'valid',
+    label: '已验证有效',
+    tone: 'valid',
+    isValidConclusion: true,
+    isBlocked: false,
+  },
+  in_progress_dev: {
+    state: 'in_progress_dev',
+    label: '开发集探索（未确认）',
+    tone: 'dev',
+    isValidConclusion: false,
+    isBlocked: false,
+  },
+  stale_superseded: {
+    state: 'stale_superseded',
+    label: '已过时（上游已变更）',
+    tone: 'stale',
+    isValidConclusion: false,
+    isBlocked: false,
+  },
+  invalidated_refuted: {
+    state: 'invalidated_refuted',
+    label: '已失效（被反驳/未达标）',
+    tone: 'invalidated',
+    isValidConclusion: false,
+    isBlocked: true,
+  },
+  invalidated_inconclusive: {
+    state: 'invalidated_inconclusive',
+    label: '已失效（证据不足）',
+    tone: 'invalidated',
+    isValidConclusion: false,
+    isBlocked: true,
+  },
+  integrity_locked: {
+    state: 'integrity_locked',
+    label: '完整性锁定（禁止采信）',
+    tone: 'invalidated',
+    isValidConclusion: false,
+    isBlocked: true,
+  },
+}
+
+export function livenessBadgeInfo(state: ClaimLivenessState | undefined | null): LivenessBadgeInfo {
+  if (state && state in LIVENESS_META) {
+    return LIVENESS_META[state]
+  }
+  return LIVENESS_META.in_progress_dev
+}
+
+export function isLivenessBlocked(state: ClaimLivenessState | undefined | null): boolean {
+  return livenessBadgeInfo(state).isBlocked
+}
+
+export function isLivenessValidConclusion(state: ClaimLivenessState | undefined | null): boolean {
+  return livenessBadgeInfo(state).isValidConclusion
+}
+
+export function isRunIntegrityLocked(run: Pick<ResearchRunState, 'live_compiler' | 'status_brief' | 'experiment_graph'>): boolean {
+  if (run.live_compiler) {
+    if (!run.live_compiler.integrity_ok || run.live_compiler.global_liveness === 'integrity_locked') {
+      return true
+    }
+  }
+  if (run.status_brief && run.status_brief.integrity_ok === false) {
+    return true
+  }
+  if (run.experiment_graph && run.experiment_graph.integrity && run.experiment_graph.integrity.ok === false) {
+    return true
+  }
+  return false
 }

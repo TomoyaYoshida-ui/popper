@@ -37,6 +37,99 @@ class EventsService(HostService):
                 merged.update(patch)
                 subscriber.put_nowait(("data: " + canonical(merged) + "\n\n").encode("utf-8"))
 
+    def _research_run_sig(self, run_dir):
+        from pathlib import Path
+        import json as _json
+        from ..core import canonical as _canonical, portable_path
+
+        run_path = Path(run_dir)
+        manifest_path = run_path / 'research.json'
+        diag_sig = self._path_sig(run_path / 'diagnostics')
+        rev_sig = self._path_sig(run_path / 'revisions')
+        worktree_sig = self._path_sig(run_path / 'revision-worktrees.sqlite')
+        split_sig = self._path_sig(run_path / 'split-confirmation.json')
+        input_sigs = ()
+        source_sig = None
+        if manifest_path.is_file():
+            try:
+                manifest = _json.loads(manifest_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                manifest = None
+            if isinstance(manifest, dict):
+                proj_raw = manifest.get('project')
+                proj_path = Path(proj_raw) if isinstance(proj_raw, str) and proj_raw else None
+                identity = manifest.get('input_identity')
+                input_hashes = identity.get('input_hashes') if isinstance(identity, dict) else None
+                proj_resolved = None
+                if proj_path is not None:
+                    try:
+                        if proj_path.is_dir():
+                            proj_resolved = proj_path.resolve()
+                    except OSError:
+                        proj_resolved = None
+                if proj_resolved is not None and isinstance(input_hashes, dict):
+                    items = []
+                    for rel in sorted(input_hashes):
+                        norm = portable_path(rel) if isinstance(rel, str) else None
+                        if norm is None:
+                            items.append((rel, None))
+                            continue
+                        target = proj_resolved / norm
+                        try:
+                            resolved_target = target.resolve()
+                            sig = (
+                                self._path_sig(resolved_target)
+                                if resolved_target.is_relative_to(proj_resolved)
+                                else None
+                            )
+                        except OSError:
+                            sig = None
+                        items.append((rel, sig))
+                    input_sigs = tuple(items)
+                if proj_resolved is not None:
+                    git_dir = proj_resolved / '.git'
+                    has_git_rev = False
+                    rev_root = run_path / 'revisions'
+                    if not git_dir.exists() and rev_root.is_dir():
+                        try:
+                            for rev_manifest_path in rev_root.glob('REV-*/revision.json'):
+                                rev_doc = _json.loads(rev_manifest_path.read_text(encoding='utf-8'))
+                                sc = ((rev_doc.get('identity') or {}).get('source_control') or {})
+                                if sc.get('kind') == 'git':
+                                    has_git_rev = True
+                                    break
+                        except (OSError, ValueError, AttributeError):
+                            has_git_rev = False
+                    git_sig = None
+                    if git_dir.exists():
+                        git_sig = (
+                            self._path_sig(git_dir / 'HEAD'),
+                            self._path_sig(git_dir / 'index'),
+                            self._path_sig(git_dir / 'refs'),
+                        )
+                    sc_sig = None
+                    if git_dir.exists() or worktree_sig is not None or has_git_rev:
+                        try:
+                            from ..research.revisions import source_control_provenance
+                            exp_spec = _json.loads((proj_resolved / 'experiment.json').read_text(encoding='utf-8'))
+                            code_files = exp_spec.get('code_files') or ()
+                            sc_sig = _canonical(source_control_provenance(proj_resolved, code_files))
+                        except Exception:
+                            sc_sig = None
+                    if git_sig is not None or sc_sig is not None:
+                        source_sig = (git_sig, sc_sig)
+        return (
+            str(run_dir),
+            self._path_sig(manifest_path),
+            self._path_sig(run_path / 'research.sqlite'),
+            diag_sig,
+            rev_sig,
+            worktree_sig,
+            split_sig,
+            input_sigs,
+            source_sig,
+        )
+
     def _fingerprints(self):
         SESSIONS_REL = self.dependencies.SESSIONS_REL
         STATE_DIR = self.dependencies.STATE_DIR
@@ -44,7 +137,13 @@ class EventsService(HostService):
             state_src = self.project / '.popper' / 'state.db'
         else:
             state_src = self.project / STATE_DIR
-        return {'state': (self._path_sig(state_src), self._job_sig(self.job)), 'workspace': (self._path_sig(self.workspaces.registry_path), self._path_sig(self.workspaces.current().path)), 'campaign': (self._path_sig(self.campaign_dir / 'campaign.json') if self.campaign_dir else None, self._job_sig(self.campaign_job), self._vendor_sig()), 'research': tuple(((str(run_dir), self._path_sig(run_dir / 'research.json'), self._path_sig(run_dir / 'research.sqlite')) for run_dir in self.research_runs)), 'chat': (str(self.workspace.root), self._path_sig(self.workspace.root / SESSIONS_REL), self._path_sig(self.workspace.root / (str(SESSIONS_REL) + '-wal')))}
+        return {
+            'state': (self._path_sig(state_src), self._job_sig(self.job)),
+            'workspace': (self._path_sig(self.workspaces.registry_path), self._path_sig(self.workspaces.current().path)),
+            'campaign': (self._path_sig(self.campaign_dir / 'campaign.json') if self.campaign_dir else None, self._job_sig(self.campaign_job), self._vendor_sig()),
+            'research': tuple(self._research_run_sig(run_dir) for run_dir in self.research_runs),
+            'chat': (str(self.workspace.root), self._path_sig(self.workspace.root / SESSIONS_REL), self._path_sig(self.workspace.root / (str(SESSIONS_REL) + '-wal'))),
+        }
 
     def _start_monitor(self):
         threading = self.dependencies.threading

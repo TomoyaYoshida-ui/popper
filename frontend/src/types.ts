@@ -287,3 +287,325 @@ export type ChatState = {
   // 界面文案（未配置提示/空态/AI 标注/错误标题/composer 占位）：后端单一下发
   labels: Record<string, string>
 }
+
+// ---- M6: Live Evidence Compiler, Evolution DAG, Diagnostics & Proof Bundle v2 ----
+export type ClaimLivenessState =
+  | 'valid'
+  | 'in_progress_dev'
+  | 'stale_superseded'
+  | 'invalidated_refuted'
+  | 'invalidated_inconclusive'
+  | 'integrity_locked'
+
+export type EvolutionEdge = {
+  edge_id: string
+  study_id: string
+  source_kind: string
+  source_id: string
+  relation: string
+  target_kind: string
+  target_id: string
+  metadata?: Record<string, unknown>
+  created_seq: number
+}
+
+export type FailureModeEntry = {
+  pattern_id: string
+  study_id: string
+  hypothesis_id: string
+  hypothesis_version: number
+  design_id?: string | null
+  revision_id?: string | null
+  source_split: string
+  failure_kind: string
+  signature_hash: string
+  pattern: {
+    reason?: string
+    detail?: string
+    [key: string]: unknown
+  }
+  evidence_refs: string[]
+  diagnostic_refs: string[]
+  created_seq: number
+}
+
+export type DiagnosticResidualQuantiles = {
+  error_definition?: string
+  min?: number
+  p10?: number
+  p25?: number
+  p50?: number
+  p75?: number
+  p90?: number
+  p99?: number
+  max?: number
+  mean?: number
+  std?: number
+  non_finite_count?: number
+}
+
+export type DiagnosticSubgroup = {
+  slice_id: string
+  scope: string
+  kind?: string
+  n: number
+  candidate_error: number
+  baseline_error?: number | null
+  delta_vs_baseline?: number | null
+  p90_error?: number
+}
+
+export type DiagnosticSliceComparison = {
+  slice_id: string
+  scope: string
+  n: number
+  candidate_error: number
+  baseline_error?: number | null
+  relative_improvement?: number | null
+}
+
+export type DiagnosticFeatureSignal = {
+  feature_index: number
+  feature_name: string
+  abs_error_corr: number
+  top_decile_err_mean: number
+  overall_mean: number
+  slice_shift_z: number
+}
+
+export type DiagnosticExecutionFailureMode = {
+  error_type: string
+  stage: string
+  non_finite_count?: number
+  reason: string
+}
+
+export type DiagnosticArtifact = {
+  schema?: string
+  diag_id: string
+  trust?: string
+  study_id?: string
+  run_id: string
+  design_id: string
+  hypothesis_id: string
+  hypothesis_version: number
+  source_split: string
+  n_rows?: number
+  metric?: { name: string; direction: string }
+  residual_quantiles?: DiagnosticResidualQuantiles
+  worst_subgroups?: DiagnosticSubgroup[]
+  slice_comparison?: DiagnosticSliceComparison[]
+  feature_error_signals?: DiagnosticFeatureSignal[]
+  execution_failure_mode?: DiagnosticExecutionFailureMode | null
+  artifact_sha256?: string
+  created_seq?: number
+  summary?: Record<string, unknown>
+}
+
+export type EvolutionGraph = {
+  schema_version: string
+  study_id: string | null
+  followup_lineage?: Record<string, unknown> | null
+  revisions: Array<{
+    hypothesis_id: string
+    hypothesis_ref?: EntityRef
+    version: number
+    parent_version: number | null
+    origin: string
+    seq: number
+  }>
+  edges: EvolutionEdge[]
+  failure_modes: FailureModeEntry[]
+  diagnostics: DiagnosticArtifact[]
+  counts: {
+    edges: number
+    failure_modes: number
+    diagnostics: number
+    revisions: number
+  }
+}
+
+export type ObservationSourceDetail = {
+  observation_id: string
+  run_id: string
+  design_id?: string | null
+  hypothesis_id?: string | null
+  hypothesis_version?: number | null
+  scope: string
+  value: number
+  unit: string
+  uncertainty: number | null
+  selector?: unknown
+  artifact_sha256?: string | null
+  trust?: string
+  receipt_integrity_ok: boolean
+  receipt_preview: Record<string, unknown> | null
+}
+
+export type LiteratureSourceItem = {
+  id: string
+  source?: string
+  title: string
+  excerpt?: string
+  identifier?: Record<string, unknown> | string
+}
+
+export type ScoopSourceItem = {
+  id: string
+  source?: string
+  title: string
+  excerpt?: string
+  identifier?: Record<string, unknown> | string
+  verified_fulltext?: boolean
+}
+
+export type FulltextSourceItem = {
+  id: string
+  paper_id?: string
+  title?: string
+  excerpt?: string
+  char_offset?: number
+  page?: number
+  identifier?: Record<string, unknown> | string
+  literature_id?: string
+  scoop_id?: string
+  text_sha256?: string
+}
+
+export type EvidenceSources = {
+  observations: Record<string, ObservationSourceDetail>
+  literature: LiteratureSourceItem[]
+  scoop: ScoopSourceItem[]
+  fulltext: FulltextSourceItem[]
+}
+
+export type LiveCompilerBindingSource = {
+  observation_id: string
+  run_id: string
+  scope: string
+  value: number
+  unit: string
+  uncertainty: number | null
+  artifact_sha256?: string | null
+  selector?: unknown
+}
+
+export type LiveCompilerBinding = {
+  binding_id?: string
+  claim_id?: string
+  observation_id?: string
+  hypothesis_id?: string
+  hypothesis_version?: number
+  design_id?: string
+  run_id?: string
+  revision_id?: string | null
+  revision_ids?: string[]
+  diagnostic_refs?: string[]
+  observation_refs?: string[]
+  decision_id?: string
+  status?: string
+  verdict?: string
+  compiled_sentence?: string
+  scientific_status?: 'supported' | 'refuted' | 'inconclusive' | 'not_evaluated'
+  metric?: string
+  metric_direction?: 'min' | 'max'
+  oriented_delta?: number | null
+  effect_type?: string
+  effect_unit?: string
+  effect_value?: number | null
+  threshold?: number | number[] | null
+  ci95?: number[] | null
+  min_meaningful_effect?: number | null
+  value?: number | null
+  unit?: string | null
+  uncertainty?: number | null
+  scope?: string
+  liveness: ClaimLivenessState
+  liveness_reason?: string | null
+  liveness_reasons?: string[]
+  confirmation_ready?: boolean
+  trust?: string
+  sources?: LiveCompilerBindingSource[]
+}
+
+export type LiveCompilerState = {
+  ok: boolean
+  integrity_ok: boolean
+  integrity_reason?: string | null
+  global_liveness: ClaimLivenessState
+  study_id: string
+  study_state_version?: number | null
+  research_manifest_sha256?: string | null
+  concluded_bindings: LiveCompilerBinding[]
+  live_bindings: LiveCompilerBinding[]
+  liveness_by_id: Record<string, ClaimLivenessState>
+  liveness_summary: Partial<Record<ClaimLivenessState, number>>
+}
+
+export type GateProblem = {
+  type: string
+  text: string
+}
+
+export type LiveCompileGateResult = {
+  passed: boolean
+  status: 'passed' | 'gate_failed'
+  problems: GateProblem[]
+  stale_warnings?: GateProblem[]
+  cited_context_ids?: string[]
+  scientific_claim?: boolean
+  has_markers?: boolean
+}
+
+export type LiveCompilePreviewResult = {
+  ok: boolean
+  status: 'passed' | 'gate_failed' | 'integrity_locked'
+  gate_result: LiveCompileGateResult
+  live_evidence: LiveCompilerState
+  liveness_summary: Partial<Record<ClaimLivenessState, number>>
+  global_liveness: ClaimLivenessState
+  cited_details?: Array<{ id: string; kind: string; liveness: unknown; authoritative: unknown }>
+}
+
+export type ProofBundleExportResult = {
+  bytes: Uint8Array
+  bundleSha256: string | null
+  filename: string
+}
+
+export type ProofBundleVerificationResult = {
+  ok: boolean
+  reason: string
+  verification_level: string
+  study_id?: string
+  study_outcome?: string
+  holdout_labels_excluded?: boolean
+  bundle_sha256?: string
+  signed?: boolean
+  signature_verified?: boolean
+  claim_count?: number
+  observation_count?: number
+  judgment_count?: number
+  revision_count?: number
+  diagnostic_count?: number
+  lineage_edge_count?: number
+  failure_mode_count?: number
+  planner_audit?: Record<string, unknown>
+  multiplicity_audit?: Record<string, unknown> | null
+  claims_summary?: Array<{
+    claim_id: string
+    status: string
+    scientific_status?: string
+    sentence_sha256?: string
+  }>
+}
+
+export type DrilldownTarget =
+  | { kind: 'observation'; id: string }
+  | { kind: 'revision'; id: string }
+  | { kind: 'diagnostic'; id: string }
+  | { kind: 'literature'; id: string }
+  | { kind: 'scoop'; id: string }
+  | { kind: 'fulltext'; id: string }
+  | { kind: 'claim'; id: string }
+  | { kind: 'failure_mode'; id: string }

@@ -62,8 +62,16 @@ class HttpRoutesService(HostService):
             headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]
             if not self.authorized():
                 return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Missing session token', trace_id=trace_id), extra_headers=headers)
+            raw_query = parse_qs(parsed.query, keep_blank_values=True)
+            version_vals = raw_query.get('version')
+            if version_vals is None:
+                bundle_version = 'v1'
+            elif len(version_vals) != 1 or version_vals[0] not in {'v1', 'v2'}:
+                return self.send(400, api_failure(ErrorCode.INVALID_REQUEST, 'Proof Bundle version 必须是 v1 或 v2', trace_id=trace_id), extra_headers=headers)
+            else:
+                bundle_version = version_vals[0]
             try:
-                zip_bytes, filename, summary = self.server.export_proof_bundle_bytes(parts[3])
+                zip_bytes, filename, summary = self.server.export_proof_bundle_bytes(parts[3], bundle_version=bundle_version)
                 headers.extend([
                     ('Content-Disposition', f'attachment; filename="{filename}"'),
                     ('X-Popper-Bundle-SHA256', summary['bundle_sha256']),
@@ -405,6 +413,44 @@ class HttpRoutesService(HostService):
                 return self.send(400, api_failure(ErrorCode.INVALID_REQUEST, str(error), trace_id=trace_id), extra_headers=headers)
             except Exception:
                 return self.send(500, api_failure(ErrorCode.EXECUTION_FAILED, 'Unable to verify Proof Bundle', trace_id=trace_id, retryable=True), extra_headers=headers)
+        if len(tool_parts) == 5 and tool_parts[:3] == ['api', 'v1', 'research'] and tool_parts[4] == 'compile-preview':
+            trace_id = new_trace_id()
+            headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]
+            if not self.authorized():
+                return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Missing session token', trace_id=trace_id), extra_headers=headers)
+            if not self.origin_ok():
+                return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Cross-origin request rejected', trace_id=trace_id), extra_headers=headers)
+            read_done = False
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if not 0 < size <= 65536:
+                    raise ProtocolError('编译预览请求长度不合法')
+                raw_body = self.rfile.read(size)
+                read_done = True
+                envelope = json.loads(raw_body)
+                if not isinstance(envelope, dict) or envelope.get('schema_version') != '1.0':
+                    raise ProtocolError('编译预览信封字段不合法')
+                keys = set(envelope)
+                if keys == {'schema_version', 'text'} and isinstance(envelope.get('text'), str):
+                    payload = {'text': envelope['text']}
+                elif keys == {'schema_version', 'manuscript'} and isinstance(envelope.get('manuscript'), dict):
+                    payload = envelope['manuscript']
+                else:
+                    raise ProtocolError('编译预览请求必须为 text 或 manuscript 信封')
+                result = self.server.compile_live_preview(tool_parts[3], payload)
+                return self.send(200, api_success(result, trace_id=trace_id), extra_headers=headers)
+            except LookupError as error:
+                if not read_done:
+                    self._drain_rejected_post()
+                return self.send(404, api_failure(ErrorCode.NOT_FOUND, str(error), trace_id=trace_id), extra_headers=headers)
+            except (ValueError, ProtocolError) as error:
+                if not read_done:
+                    self._drain_rejected_post()
+                return self.send(400, api_failure(ErrorCode.INVALID_REQUEST, str(error), trace_id=trace_id), extra_headers=headers)
+            except Exception:
+                if not read_done:
+                    self._drain_rejected_post()
+                return self.send(500, api_failure(ErrorCode.EXECUTION_FAILED, 'Unable to compile live preview', trace_id=trace_id, retryable=True), extra_headers=headers)
         if route == '/api/research/resume':
             trace_id = new_trace_id()
             headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]

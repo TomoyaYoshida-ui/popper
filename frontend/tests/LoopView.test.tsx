@@ -9,6 +9,8 @@ vi.mock('../src/api', async (original) => ({ ...await original<typeof api>(),
   fetchBoundDrafts: vi.fn(async () => []), fetchDesignJobs: vi.fn(async () => []),
   fetchRevisionWorktrees: vi.fn(async () => ({ worktrees: [], jobs: [], registries: [], job_registries: [] })),
   createBoundDraft: vi.fn(), fetchResearchEvidence: vi.fn(),
+  fetchRevision: vi.fn(), compileLivePreview: vi.fn(),
+  exportProofBundle: vi.fn(), verifyProofBundle: vi.fn(),
   writeResumeCheckpoint: vi.fn() }))
 vi.mock('../src/components/StudyLifecyclePanel', () => ({ StudyLifecyclePanel: () => <div>研究下一步</div> }))
 vi.mock('../src/components/ConfirmProvider', () => ({ useConfirmation: () => vi.fn(async () => true) }))
@@ -152,5 +154,46 @@ describe('Study summary and resource navigation', () => {
     fireEvent.change(screen.getByLabelText('续作意图'), { target: { value: 'retry' } })
     fireEvent.click(screen.getByRole('button', { name: '保存续作意图' }))
     await waitFor(() => expect(screen.getByText('续作意图不能为空')).toBeTruthy())
+  })
+  it('renders M6 panels without eager fetches and preserves singular status/note landmarks', () => {
+    const run = {
+      ok: true, run_dir: 'C:/synthetic/study-m6', state_version: 5, events_total: 10,
+      manifest: { study_id: 'S-m6', project: 'C:/synthetic' }, lifecycle_phase: 'researching',
+      study: { question: 'M6 integration question', status: 'active' },
+      claims: [], observations: [], hypotheses: [], revisions: [], decisions: [], reflections: [],
+      status_brief: {
+        phase: 'researching', study_status: 'active', integrity_ok: true, observations: 0,
+        latest_judgment: null, claim_status: null, budget: null,
+        read_as: '尚未结束：继续 research run / confirm。',
+        resume: { last_runtime_step: 1, last_action_kind: 'run', checkpoint: 'check diagnostics' },
+      },
+      diagnostics: [{
+        diag_id: 'DIAG-0123456789abcdef', run_id: 'RUN-1', design_id: 'D-1',
+        hypothesis_id: 'H-1', hypothesis_version: 1, source_split: 'dev_diag',
+        residual_quantiles: { p50: 0.05, p90: 0.14 },
+      }],
+      evolution_graph: {
+        schema_version: '1.0', study_id: 'S-m6', followup_lineage: null,
+        revisions: [{ hypothesis_id: 'H-1', version: 1, parent_version: null, origin: 'created', seq: 1 }],
+        edges: [], failure_modes: [], diagnostics: [],
+        counts: { edges: 0, failure_modes: 0, diagnostics: 1, revisions: 1 },
+      },
+      live_compiler: {
+        ok: true, integrity_ok: true, integrity_reason: null, global_liveness: 'in_progress_dev',
+        study_id: 'S-m6', concluded_bindings: [], live_bindings: [],
+        liveness_by_id: {}, liveness_summary: {},
+      },
+    }
+    render(<LoopView {...base} research={{ runs: [run], trusted_local: false, status_labels: { study: { active: '进行中' } } } as unknown as ResearchState} />)
+    expect(screen.getByRole('status').textContent).toMatch(/尚未结束/)
+    expect(screen.getByRole('note').textContent).toMatch(/check diagnostics/)
+    expect(screen.getByLabelText('活科学声明编译器工作台')).toBeTruthy()
+    expect(screen.getByLabelText('假设演化图谱与失败谱系')).toBeTruthy()
+    expect(screen.getByLabelText('误差归因与诊断面板')).toBeTruthy()
+    expect(screen.getByLabelText('Proof Bundle 导出与离线验真')).toBeTruthy()
+    expect(api.fetchResearchEvidence).not.toHaveBeenCalled()
+    expect(api.fetchRevision).not.toHaveBeenCalled()
+    expect(api.compileLivePreview).not.toHaveBeenCalled()
+    expect(api.exportProofBundle).not.toHaveBeenCalled()
   })
 })

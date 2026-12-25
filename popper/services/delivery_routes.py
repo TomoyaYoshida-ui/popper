@@ -23,15 +23,26 @@ class DeliveryRoutesService(HostService):
             raise ProtocolError('未知披露声明口径')
         with self.server.materialize_lock:
             out = self.server.workspace.ensure_deliverables_dir()
-            from ..research.manuscript_gate import load_known_manuscript_ids
+            from ..research import manuscript_gate as _mg
             run_dirs = tuple(getattr(self.server, 'research_runs', ()) or ())
             roots = (self.server.project, *run_dirs)
             if getattr(self.server, 'campaign_dir', None):
                 roots = (*roots, self.server.campaign_dir)
-            known_ids = load_known_manuscript_ids(*roots, run_dirs=run_dirs)
+            if run_dirs and hasattr(_mg, 'load_known_manuscript_context'):
+                ctx = _mg.load_known_manuscript_context(*roots, run_dirs=run_dirs)
+                known_ids = ctx['known_ids']
+                authoritative_values = ctx.get('authoritative_values')
+                liveness_by_id = ctx.get('liveness_by_id')
+            else:
+                known_ids = _mg.load_known_manuscript_ids(*roots, run_dirs=run_dirs)
+                authoritative_values = None
+                liveness_by_id = None
             try:
                 res = Materializer(self.server.project).materialize(
-                    manuscript, out, template, disclosure, known_ids=known_ids)
+                    manuscript, out, template, disclosure,
+                    known_ids=known_ids,
+                    authoritative_values=authoritative_values,
+                    liveness_by_id=liveness_by_id)
             except ProtocolError as error:
                 status = getattr(error, 'gate_status', None) or 'gate_failed'
                 self.send(409, {

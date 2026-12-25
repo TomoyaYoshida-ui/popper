@@ -8,13 +8,31 @@ study_versions / families 四张表，实体形状与 ResearchStore.get()/list()
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 
-from ..core import canonical, digest, file_hash, read_json
+from ..core import (
+    ProtocolError,
+    canonical,
+    digest,
+    file_hash,
+    is_safe_relative,
+    portable_path,
+    read_json,
+)
 from ..identity import EntityKind, parse_id
 from .controller import research_lifecycle_phase
+from .diagnostics import (
+    _FORBIDDEN_FILENAMES,
+    _FORBIDDEN_JSON_KEYS,
+    _REPARSE_ATTRIBUTE,
+    load_diagnostics,
+)
+
+_LIVE_COMPILER_GUARD = threading.local()
 
 # snapshots 里与研究工作台相关的实体类型；顺序即 API 投影顺序。
 _ENTITY_KINDS = ("study", "hypothesis", "design", "run", "observation", "decision",
@@ -264,6 +282,13 @@ def _project(conn, study_id, manifest, run_dir) -> dict:
                          for row in entities['claim']]
     claim_card = _claim_card_view(manifest, split_confirmation)
     lifecycle = _lifecycle_projection(manifest, study, entities["decision"], run_dir)
+    diagnostics = _merged_diagnostics(run_dir, sidecars, study_id)
+    evidence_sources = _evidence_sources(
+        manifest.get("project"), run_dir, entities["observation"]
+    )
+    live_compiler = _live_compiler_projection(
+        manifest.get("project"), run_dir, study_id, state_version
+    )
     projected = {"ok": True,
             **lifecycle,
             "manifest": {"study_id": study_id,
@@ -287,6 +312,9 @@ def _project(conn, study_id, manifest, run_dir) -> dict:
             'judgments': entities['judgment'],
             "budget": budget, "events_total": events_total,
             "experiment_graph": graph, "evolution_graph": evolution_graph,
+            "diagnostics": diagnostics,
+            "evidence_sources": evidence_sources,
+            "live_compiler": live_compiler,
             "claim_card": claim_card}
     from ..demo import summarize_research_status
     from .resume_context import project_resume_context
@@ -737,3 +765,270 @@ def _evolution_graph(manifest: dict, sidecars: dict, revisions: list[dict]) -> d
             "revisions": len(revisions),
         },
     }
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        attrs = getattr(path.lstat(), "st_file_attributes", 0)
+        return bool(attrs & _REPARSE_ATTRIBUTE)
+    except OSError:
+        return True
+
+
+def _is_plain_within(path: Path, allowed_roots: tuple[Path, ...]) -> Path | None:
+    """Verify path has no symlinks/reparse points and resolves inside allowed_roots."""
+    try:
+        if _is_reparse_or_symlink(path):
+            return None
+        for parent in path.parents:
+            if _is_reparse_or_symlink(parent):
+                return None
+            if parent in allowed_roots:
+                break
+        resolved = path.resolve()
+    except OSError:
+        return None
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        return None
+    if resolved.name.casefold() in _FORBIDDEN_FILENAMES:
+        return None
+    return resolved
+
+
+def _contains_forbidden_keys(obj) -> str | None:
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            if isinstance(key, str) and key.casefold() in _FORBIDDEN_JSON_KEYS:
+                return key
+            found = _contains_forbidden_keys(value)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _contains_forbidden_keys(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _extract_selector_value(obj, selector: str | None):
+    if not isinstance(selector, str) or not selector:
+        return None
+    current = obj
+    try:
+        for part in selector.split("."):
+            if isinstance(current, list):
+                current = current[int(part)]
+            elif isinstance(current, dict):
+                current = current[part]
+            else:
+                return None
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+    return current
+
+
+_RAW_ROW_KEYS = frozenset({"rows", "raw_rows", "predictions", "y_true", "labels"})
+
+
+def _strip_raw_rows(obj):
+    if isinstance(obj, dict):
+        return {
+            k: _strip_raw_rows(v)
+            for k, v in obj.items()
+            if not (isinstance(k, str) and (
+                k.casefold() in _FORBIDDEN_JSON_KEYS or k.casefold() in _RAW_ROW_KEYS
+            ))
+        }
+    if isinstance(obj, list):
+        return [_strip_raw_rows(item) for item in obj]
+    return obj
+
+
+def _bounded_receipt_preview(art_obj, obs: dict) -> dict:
+    if not isinstance(art_obj, dict):
+        return {
+            "metric": obs.get("unit"),
+            "per_seed": None,
+            "ci95": None,
+            "slices": None,
+            "selected_value": None,
+        }
+    per_seed = art_obj.get("per_seed")
+    bounded_per_seed = _strip_raw_rows(per_seed[:64]) if isinstance(per_seed, list) else None
+    ci95 = art_obj.get("ci95")
+    bounded_ci95 = list(ci95[:2]) if isinstance(ci95, list) and len(ci95) == 2 else None
+    slices = art_obj.get("slices")
+    bounded_slices = _strip_raw_rows(slices[:32]) if isinstance(slices, list) else None
+    selected = _strip_raw_rows(_extract_selector_value(art_obj, obs.get("selector")))
+    preview = {
+        "metric": art_obj.get("metric") if art_obj.get("metric") is not None else obs.get("unit"),
+        "per_seed": bounded_per_seed,
+        "ci95": bounded_ci95,
+        "slices": bounded_slices,
+        "selected_value": selected,
+    }
+    while len(canonical(preview).encode("utf-8")) > 16384:
+        if isinstance(preview["slices"], list) and preview["slices"]:
+            preview["slices"].pop()
+        elif isinstance(preview["per_seed"], list) and preview["per_seed"]:
+            preview["per_seed"].pop()
+        else:
+            break
+    return preview
+
+
+def _merged_diagnostics(run_dir: Path, sidecars: dict, study_id: str) -> list[dict]:
+    try:
+        loaded = load_diagnostics(run_dir)
+    except (OSError, ProtocolError, ValueError):
+        return []
+    sidecar_by_id = {
+        row["diag_id"]: row
+        for row in (sidecars.get("diagnostics") or [])
+        if isinstance(row, dict) and isinstance(row.get("diag_id"), str)
+    }
+    merged = []
+    for item in loaded:
+        if item.get("study_id") not in (None, study_id):
+            continue
+        row = dict(item)
+        meta = sidecar_by_id.get(item["diag_id"])
+        row["created_seq"] = meta.get("created_seq") if meta is not None else None
+        row["artifact_sha256"] = meta.get("artifact_sha256") if meta is not None else None
+        merged.append(row)
+    return merged
+
+
+def _evidence_sources(project_raw, run_dir: Path, observations: list[dict]) -> dict:
+    from .fulltext_context import load_fulltext_excerpts
+    from .literature_context import load_literature_hits
+    from .scoop_context import load_scoop_hits
+
+    run_resolved = None
+    try:
+        if not _is_reparse_or_symlink(run_dir):
+            run_resolved = run_dir.resolve()
+    except OSError:
+        run_resolved = None
+
+    proj_resolved = None
+    if isinstance(project_raw, str) and project_raw.strip():
+        try:
+            proj_candidate = Path(project_raw)
+            if not _is_reparse_or_symlink(proj_candidate) and proj_candidate.is_dir():
+                proj_resolved = proj_candidate.resolve()
+        except OSError:
+            proj_resolved = None
+
+    allowed_roots = tuple(r for r in (proj_resolved, run_resolved) if r is not None)
+
+    obs_map = {}
+    for obs in observations:
+        obs_id = obs.get("entity_id") or obs.get("observation_id")
+        if not isinstance(obs_id, str) or not obs_id:
+            continue
+        receipt_integrity_ok = False
+        receipt_preview = None
+        art_id = obs.get("artifact_id")
+        expected_sha = obs.get("artifact_sha256")
+        if (
+            allowed_roots
+            and isinstance(art_id, str)
+            and art_id.strip()
+            and isinstance(expected_sha, str)
+            and expected_sha
+            and not art_id.startswith(("\\\\", "//"))
+            and ".." not in Path(art_id.replace("\\", "/")).parts
+        ):
+            candidates: list[Path] = []
+            if is_safe_relative(art_id):
+                norm = portable_path(art_id)
+                if norm is not None:
+                    candidates.extend(root / norm for root in allowed_roots)
+            elif re.match(r"^(?:[A-Za-z]:[\\/]|/)", art_id):
+                candidates.append(Path(art_id))
+            for cand in candidates:
+                resolved_art = _is_plain_within(cand, allowed_roots)
+                if resolved_art is None or not resolved_art.is_file():
+                    continue
+                try:
+                    if file_hash(resolved_art) != expected_sha:
+                        continue
+                    art_obj = read_json(resolved_art)
+                except (OSError, ValueError):
+                    continue
+                if _contains_forbidden_keys(art_obj) is not None:
+                    continue
+                receipt_integrity_ok = True
+                receipt_preview = _bounded_receipt_preview(art_obj, obs)
+                break
+
+        obs_map[obs_id] = {
+            "observation_id": obs_id,
+            "run_id": obs.get("run_id"),
+            "design_id": obs.get("design_id"),
+            "hypothesis_id": obs.get("hypothesis_id"),
+            "hypothesis_version": obs.get("hypothesis_version"),
+            "scope": obs.get("scope"),
+            "value": obs.get("value"),
+            "unit": obs.get("unit"),
+            "uncertainty": obs.get("uncertainty"),
+            "selector": obs.get("selector"),
+            "artifact_sha256": expected_sha,
+            "trust": obs.get("trust"),
+            "receipt_integrity_ok": receipt_integrity_ok,
+            "receipt_preview": receipt_preview,
+        }
+
+    search_roots = tuple(r for r in (proj_resolved, run_resolved) if r is not None and r.exists())
+    try:
+        literature = load_literature_hits(*search_roots) if search_roots else []
+    except (OSError, ProtocolError, ValueError):
+        literature = []
+    try:
+        scoop = load_scoop_hits(*search_roots) if search_roots else []
+    except (OSError, ProtocolError, ValueError):
+        scoop = []
+    try:
+        fulltext = load_fulltext_excerpts(*search_roots) if search_roots else []
+    except (OSError, ProtocolError, ValueError):
+        fulltext = []
+
+    return {
+        "observations": obs_map,
+        "literature": literature,
+        "scoop": scoop,
+        "fulltext": fulltext,
+    }
+
+
+def _live_compiler_projection(project_raw, run_dir: Path, study_id: str, state_version) -> dict | None:
+    if getattr(_LIVE_COMPILER_GUARD, "active", False):
+        return None
+    _LIVE_COMPILER_GUARD.active = True
+    try:
+        from . import evidence_binding as _eb
+
+        fn = getattr(_eb, "compile_live_evidence", None)
+        if fn is None:
+            return None
+        return fn(project_raw or "", run_dir, draft_mode="in_progress_live")
+    except Exception as error:
+        return {
+            "ok": False,
+            "integrity_ok": False,
+            "integrity_reason": str(error),
+            "global_liveness": "integrity_locked",
+            "study_id": study_id,
+            "study_state_version": state_version,
+            "research_manifest_sha256": None,
+            "concluded_bindings": [],
+            "live_bindings": [],
+            "liveness_by_id": {},
+            "liveness_summary": {},
+        }
+    finally:
+        _LIVE_COMPILER_GUARD.active = False

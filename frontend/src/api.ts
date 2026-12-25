@@ -1,4 +1,35 @@
-import type { PopperState, ChatState, EntityRef } from './types'
+import type {
+  PopperState,
+  ChatState,
+  EntityRef,
+  Manuscript,
+  ClaimLivenessState,
+  EvolutionGraph,
+  EvolutionEdge,
+  FailureModeEntry,
+  DiagnosticArtifact,
+  EvidenceSources,
+  LiveCompilerBinding,
+  LiveCompilerState,
+  LiveCompilePreviewResult,
+  ProofBundleExportResult,
+  ProofBundleVerificationResult,
+  DrilldownTarget,
+} from './types'
+export type {
+  ClaimLivenessState,
+  EvolutionGraph,
+  EvolutionEdge,
+  FailureModeEntry,
+  DiagnosticArtifact,
+  EvidenceSources,
+  LiveCompilerBinding,
+  LiveCompilerState,
+  LiveCompilePreviewResult,
+  ProofBundleExportResult,
+  ProofBundleVerificationResult,
+  DrilldownTarget,
+}
 import type { ContextPreview, HandoffFields, TaskContext } from './taskContext'
 
 async function contextRequest<T>(path: string, data?: Record<string, unknown>): Promise<T> {
@@ -259,6 +290,10 @@ export type ResearchRunState = {
   budget?: { family_id: string; cap: number; reserved: number; spent: number; available: number } | null
   events_total?: number
   experiment_graph?: ExperimentGraph
+  evolution_graph?: EvolutionGraph
+  diagnostics?: DiagnosticArtifact[]
+  evidence_sources?: EvidenceSources
+  live_compiler?: LiveCompilerState
   claim_card?: {
     feature?: string | null; label?: string | null
     direction?: 'positive' | 'negative' | null
@@ -1395,3 +1430,70 @@ export type ProviderConfig = {
 export const fetchProviderConfig = () => contextRequest<ProviderConfig>('/api/v1/provider-config')
 export const saveProviderConfig = (data: { workspace_id: string; base_url: string; model: string; api_key?: string; token_budget: number | null; cost_budget_micros: number | null }) => contextRequest<ProviderConfig>('/api/v1/provider-config', data)
 export const testProviderConfig = () => contextRequest<{ ok: boolean; model: string }>('/api/v1/provider-config/test', {})
+
+export async function exportProofBundle(
+  studyId: string,
+  version?: 'v1' | 'v2',
+): Promise<ProofBundleExportResult> {
+  const t = await sessionToken()
+  const qs = version ? `?version=${encodeURIComponent(version)}` : ''
+  const res = await fetch(`/api/v1/research/${encodeURIComponent(studyId)}/proof-bundle${qs}`, {
+    headers: { 'X-Popper-Token': t },
+  })
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } }
+    throw new Error(body.error?.message || `导出 Proof Bundle 失败：HTTP ${res.status}`)
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer())
+  const bundleSha256 = res.headers.get('X-Popper-Bundle-SHA256')
+  const disposition = res.headers.get('Content-Disposition') ?? ''
+  const filenameMatch = disposition.match(/filename="([^"]+)"/)
+  const filename = filenameMatch?.[1] || `proof-bundle-${studyId}-${version ?? 'v1'}.zip`
+  return { bytes, bundleSha256, filename }
+}
+
+export async function verifyProofBundle(
+  bundleB64: string,
+  options?: { public_key_pem?: string | null; require_signature?: boolean },
+): Promise<ProofBundleVerificationResult> {
+  const t = await sessionToken()
+  const payload: Record<string, unknown> = {
+    schema_version: '1.0',
+    bundle_b64: bundleB64,
+  }
+  if (options?.public_key_pem !== undefined) payload.public_key_pem = options.public_key_pem
+  if (options?.require_signature !== undefined) payload.require_signature = options.require_signature
+  const res = await fetch('/api/v1/research/proof-bundle/verify', {
+    method: 'POST',
+    headers: { 'X-Popper-Token': t, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  const body = (await res.json().catch(() => ({}))) as {
+    data?: ProofBundleVerificationResult
+    error?: { message?: string }
+  }
+  if (!res.ok || !body.data) {
+    throw new Error(body.error?.message || `验真 Proof Bundle 失败：HTTP ${res.status}`)
+  }
+  return body.data
+}
+
+export async function compileLivePreview(
+  studyId: string,
+  payload: { text: string } | { manuscript: Manuscript },
+): Promise<LiveCompilePreviewResult> {
+  const t = await sessionToken()
+  const res = await fetch(`/api/v1/research/${encodeURIComponent(studyId)}/compile-preview`, {
+    method: 'POST',
+    headers: { 'X-Popper-Token': t, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ schema_version: '1.0', ...payload }),
+  })
+  const body = (await res.json().catch(() => ({}))) as {
+    data?: LiveCompilePreviewResult
+    error?: { message?: string }
+  }
+  if (!res.ok || !body.data) {
+    throw new Error(body.error?.message || `实时编译预览失败：HTTP ${res.status}`)
+  }
+  return body.data
+}

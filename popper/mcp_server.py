@@ -31,6 +31,7 @@ from .demo import summarize_research_status
 from .research.contracts import DESIGN_PROPOSAL_FIELDS, HYPOTHESIS_PROPOSAL_FIELDS
 from .research.controller import ResearchController
 from .research.manuscript_gate import (
+    load_known_manuscript_context,
     load_known_manuscript_ids,
     manuscript_body_text,
     validate_manuscript_writing,
@@ -1114,7 +1115,8 @@ class MCPServer(_BasePopperMCPServer):
                 if proj not in roots:
                     roots.append(proj)
 
-            known_ids = load_known_manuscript_ids(*roots, run_dirs=tuple(run_dirs))
+            context = load_known_manuscript_context(*roots, run_dirs=tuple(run_dirs))
+            known_ids = context["known_ids"]
             if args.get("manuscript_path") is not None:
                 ms_path = self._resolve_inside_roots(
                     args["manuscript_path"], must_exist=True, expect_dir=False
@@ -1129,7 +1131,12 @@ class MCPServer(_BasePopperMCPServer):
                 body_text = args["text"]
             else:
                 raise ProtocolError("popper_check_manuscript 需要 manuscript_path、manuscript_json 或 text")
-            return validate_manuscript_writing(body_text, known_ids=known_ids)
+            return validate_manuscript_writing(
+                body_text,
+                known_ids=known_ids,
+                authoritative_values=context["authoritative_values"],
+                liveness_by_id=context["liveness_by_id"],
+            )
 
         if name == "popper_multisource_status":
             if set(args) - {"project_dir"}:

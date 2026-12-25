@@ -981,8 +981,15 @@ class Workstation(ThreadingHTTPServer):
     def review_bound_draft_from_workbench(self, study_id, draft_id, reason):
         return self._service('deliverables').dispatch('review_bound_draft_from_workbench', study_id, draft_id, reason)
 
-    def export_proof_bundle_bytes(self, study_id):
-        return self._service('deliverables').dispatch('export_proof_bundle_bytes', study_id)
+    def export_proof_bundle_bytes(self, study_id, *, bundle_version="v1"):
+        return self._service('deliverables').dispatch(
+            'export_proof_bundle_bytes', study_id, bundle_version=bundle_version
+        )
+
+    def compile_live_preview(self, study_id, manuscript_or_text):
+        return self._service('deliverables').dispatch(
+            'compile_live_preview', study_id, manuscript_or_text
+        )
 
     def verify_proof_bundle_bytes(self, zip_bytes, *, public_key_pem=None, require_signature=False):
         return self._service('deliverables').dispatch(
@@ -1431,20 +1438,27 @@ class Handler(BaseHTTPRequestHandler):
         # SPA 回退
         return self.send(200, (dist / "index.html").read_text(encoding="utf-8"), "text/html; charset=utf-8")
 
-    def _drain_rejected_post(self):
+    def _drain_rejected_post(self, *, max_bytes=1_048_576):
         # Windows can reset a connection carrying an unread request body before
-        # the client receives our 403. Never parse or act on rejected input.
+        # the client receives our 4xx response. Never parse or act on rejected input.
         if self.command != "POST":
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if 0 < size <= 65_536:
+            if 0 < size <= max_bytes:
                 previous_timeout = self.connection.gettimeout()
                 try:
                     self.connection.settimeout(0.5)
-                    self.rfile.read(size)
+                    remaining = size
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(remaining, 65_536))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
                 finally:
                     self.connection.settimeout(previous_timeout)
+            elif size > max_bytes:
+                self.close_connection = True
         except (OSError, ValueError):
             pass
 

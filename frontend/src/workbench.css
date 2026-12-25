@@ -438,3 +438,64 @@
 .provider-dialog input { width: 100%; padding: 9px 10px; border: 1px solid var(--border); background: var(--panel); color: var(--fg); }
 .provider-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
 .provider-actions button { padding: 8px 12px; }
+
+/* ---- M6: Evolution DAG, Diagnostics, Live Claim Compiler & Proof Bundle v2 ---- */
+.notice.warn { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, var(--panel)); color: var(--fg); }
+.liveness-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 650; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--pill); color: var(--fg-2); white-space: nowrap; }
+.liveness-badge.tone-valid { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 45%, transparent); background: color-mix(in srgb, var(--ok) 12%, var(--panel)); }
+.liveness-badge.tone-dev { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 45%, transparent); background: color-mix(in srgb, var(--blue) 12%, var(--panel)); }
+.liveness-badge.tone-stale { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 50%, transparent); background: color-mix(in srgb, var(--warn) 14%, var(--panel)); }
+.liveness-badge.tone-invalidated { color: var(--red); border-color: color-mix(in srgb, var(--red) 55%, transparent); background: color-mix(in srgb, var(--red) 14%, var(--panel)); }
+
+.compiler-binding-list { display: grid; gap: 10px; margin-top: 8px; }
+.compiler-binding-card { border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; background: var(--card); display: grid; gap: 8px; }
+.compiler-binding-card.tone-stale { border-color: color-mix(in srgb, var(--warn) 55%, var(--border)); }
+.compiler-binding-card.tone-invalidated { border-color: color-mix(in srgb, var(--red) 60%, var(--border)); background: color-mix(in srgb, var(--red) 5%, var(--card)); }
+.compiler-binding-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.compiler-sentence { font-size: 13.5px; line-height: 1.6; color: var(--fg); }
+.compiler-blocked-text { font-size: 13px; line-height: 1.6; color: var(--muted); text-decoration: line-through; }
+.compiler-metrics-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; }
+.compiler-num-chip { border: 1px solid var(--border); background: var(--card-2); color: var(--accent-2); font-family: var(--mono); font-size: 12px; padding: 3px 9px; border-radius: 7px; }
+.compiler-num-chip:hover { border-color: var(--accent); }
+.compiler-num-chip.blocked { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, var(--border)); text-decoration: line-through; }
+.compiler-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.compiler-preview-box { border-top: 1px solid var(--border-soft); padding-top: 14px; }
+.compiler-group h3 { font-size: 13.5px; color: var(--fg-2); margin-bottom: 6px; }
+
+.drilldown-drawer { margin-top: 14px; border: 1px solid var(--accent); border-radius: 10px; background: var(--card-2); padding: 14px; }
+.drilldown-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 8px; }
+.drilldown-pre { max-height: 320px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 8px; }
+
+.dag-layout { display: grid; gap: 14px; margin-top: 8px; }
+.dag-lane { border: 1px solid var(--border-soft); border-radius: 10px; padding: 12px; background: var(--card); }
+.dag-lane-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+.dag-lane-title { font-size: 12.5px; font-weight: 600; color: var(--fg-2); margin-bottom: 8px; }
+.dag-lane-head .dag-lane-title { margin-bottom: 0; }
+.dag-nodes { display: grid; gap: 8px; }
+.dag-node { border: 1px solid var(--border); border-radius: 8px; padding: 10px; background: var(--panel); }
+.dag-node-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.dag-node-desc { font-size: 12.5px; margin-top: 4px; color: var(--fg-2); }
+.dag-sublist { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.dag-subchip, .dag-pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; background: var(--pill); border: 1px solid var(--border-soft); color: var(--fg-2); }
+.dag-pill-fail { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, var(--border)); }
+.dag-failure-chip { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--red) 50%, var(--border)); background: color-mix(in srgb, var(--red) 12%, var(--panel)); color: var(--red); }
+.dag-chip-groups { display: flex; flex-wrap: wrap; gap: 6px; }
+.dag-dirty-flag { color: var(--warn); font-size: 10.5px; font-weight: 600; }
+.dag-failure-list { display: grid; gap: 8px; }
+.dag-failure-mode { border: 1px solid color-mix(in srgb, var(--red) 35%, var(--border)); border-radius: 8px; padding: 10px; background: var(--panel); }
+.dag-edge-list { display: grid; gap: 5px; }
+.dag-edge-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--border-soft); font-size: 12px; }
+.dag-edge-row:last-child { border-bottom: 0; }
+.dag-edge-rel { color: var(--accent-2); font-size: 11.5px; }
+
+.diag-quantiles-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 8px; margin-top: 6px; }
+.diag-quantiles-grid > div { border: 1px solid var(--border-soft); border-radius: 8px; padding: 6px 8px; background: var(--card); display: grid; gap: 2px; }
+.diag-quantiles-grid span { font-size: 11px; color: var(--muted); }
+.diag-quantiles-grid strong { font-family: var(--mono); font-size: 13px; }
+.diag-block { margin-top: 12px; }
+.diag-block h3 { font-size: 13px; color: var(--fg-2); margin-bottom: 6px; }
+.diag-table-wrap { overflow-x: auto; }
+.diag-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.diag-table th, .diag-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border-soft); }
+.diag-table th { color: var(--muted); font-weight: 600; }
+.ev-chip.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--card)); }

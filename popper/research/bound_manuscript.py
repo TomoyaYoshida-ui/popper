@@ -13,7 +13,7 @@ from pathlib import Path
 
 from ..core import ProtocolError, file_hash, read_json, write_json
 from ..evidence import BARE_NUMBER_PATTERN
-from .evidence_binding import verify_research_evidence
+from .evidence_binding import compile_live_evidence, verify_research_evidence
 
 
 def _validate_input(spec, bindings):
@@ -101,6 +101,11 @@ def _render(spec, bindings):
 
 def _expected(project_dir, run_dir, evidence_dir, manuscript_json):
     verify_research_evidence(project_dir, run_dir, evidence_dir)
+    live = compile_live_evidence(project_dir, run_dir, draft_mode="in_progress_live")
+    if not live.get("integrity_ok") or live.get("global_liveness") == "integrity_locked":
+        raise ProtocolError(
+            f"研究完整性锁定，禁止导出证据绑定草稿: {live.get('integrity_reason') or 'integrity_locked'}"
+        )
     evidence_path = Path(evidence_dir) / "research-evidence.json"
     evidence = read_json(evidence_path)
     bindings = {item["claim_id"]: item for item in evidence["bindings"]}

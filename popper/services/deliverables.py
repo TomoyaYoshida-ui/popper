@@ -88,20 +88,36 @@ class DeliverablesService(HostService):
             finally:
                 experiment.close()
 
-    def export_proof_bundle_bytes(self, study_id):
+    def export_proof_bundle_bytes(self, study_id, *, bundle_version='v1'):
         Path = self.dependencies.Path
         ProtocolError = self.dependencies.ProtocolError
         compile_proof_bundle = self.dependencies.compile_proof_bundle
         tempfile = self.dependencies.tempfile
+        if bundle_version not in {'v1', 'v2'}:
+            raise ProtocolError('Proof Bundle version 必须是 v1 或 v2')
         run_dir = self.research_run_for_study(study_id)
         with tempfile.TemporaryDirectory(prefix='popper-proof-http-') as staged:
             safe_id = ''.join(ch if ch.isalnum() or ch in '._-' else '_' for ch in str(study_id))
-            out_zip = Path(staged) / f'proof-bundle-{safe_id}.zip'
-            summary = compile_proof_bundle(run_dir, out_zip, format='zip')
+            suffix = '-v2' if bundle_version == 'v2' else ''
+            out_zip = Path(staged) / f'proof-bundle-{safe_id}{suffix}.zip'
+            summary = compile_proof_bundle(
+                run_dir, out_zip, format='zip', bundle_version=bundle_version
+            )
             zip_bytes = out_zip.read_bytes()
         if len(zip_bytes) > 16 * 1024 * 1024:
             raise ProtocolError('Proof Bundle 体积超过 16 MiB 限制')
         return (zip_bytes, out_zip.name, summary)
+
+    def compile_live_preview(self, study_id, manuscript_or_text):
+        read_json = self.dependencies.read_json
+        run_dir = self.research_run_for_study(study_id)
+        manifest = read_json(run_dir / 'research.json')
+        from ..research.workbench_drafts import compile_live_draft_preview
+        return compile_live_draft_preview(
+            manifest.get('project') or '',
+            run_dir,
+            manuscript_or_text,
+        )
 
     def verify_proof_bundle_bytes(self, zip_bytes, *, public_key_pem=None, require_signature=False):
         Path = self.dependencies.Path

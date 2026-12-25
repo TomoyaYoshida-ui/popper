@@ -158,5 +158,22 @@
 | 独立复跑 M5 新增 5 测试文件（`test_schema_v3_migration` / `test_proof_bundle_compat` / `test_mcp_readonly_preview` / `test_evolution_graph_and_dead_ends` / `test_knowledge_index_and_security`） | **40 passed**（**0 failed**，82.4s）。 |
 | 独立复跑离线消融 `python evaluation/eval_memory_graph.py` | 退出码 `0`；`experiments_to_valid: 4 → 1`（`-75.0%`）、`cross_study_confirmation_leaks: 0`（自动剥离重叠数据集研究确认记录）、`poison_rejection_rate: 1.0 (16/16)`。 |
 
+---
+
+## 2026-12-25：M6（Leap 3）活科学声明编译器前端工作台验收
+
+**实现范围**（分支 `autopilot`，基于 `2a969aa`）：
+- 前端拆解：`frontend/src/components/LoopView.tsx`（1012 → 264 行）拆分为 `StudyOverviewCard.tsx`、`StudyEvolutionDag.tsx`、`DiagnosticsPanel.tsx`、`ClaimCompilerWorkbench.tsx`、`ProofBundlePanel.tsx`、`BenchmarkPanel.tsx`，严守 `?mode=ro` 只读边界。
+- 活声明编译与失效门禁：`evidence_binding.py`（`in_progress_live`）、`claim_projection.py`、`manuscript_gate.py`、`bound_manuscript.py`、`workbench_drafts.py`、`readout.py`、`events.py`、`http_routes.py`、`delivery_routes.py`、`deliverables.py`、`server.py`、`mcp_server.py`、`materialize.py`。
+- 演化图谱与 Proof Bundle v2：`proof_bundle.py`（`popper.proof-bundle/v2` + `v1` 默认兼容）、`cli.py` 与前端一键导出/验真面板。
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| 前端构建 `cd frontend && npm run build` | 退出码 `0`（`1181 modules transformed`）。 |
+| 前端全量 `cd frontend && npm test`（独立复跑） | **28 files / 184 tests passed**（**0 failed**，9.08s）。 |
+| 后端全量 `python -m pytest -q --tb=line` | **2081 passed**, **33 skipped**, 764 subtests passed（**0 failed**, 0 warnings）。 |
+| 独立复跑 M6 新增后端 3 测试文件（`test_living_claim_compiler` / `test_proof_bundle_v2_and_http` / `test_challenger_m6_probes`） | **23 passed**（**0 failed**，71.7s）。 |
+
+
 
 

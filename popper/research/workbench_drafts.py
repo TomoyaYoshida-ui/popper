@@ -8,9 +8,14 @@ from pathlib import Path
 from ..core import ProtocolError, digest, read_json, write_json
 from .bound_manuscript import (_validate_input, materialize_bound_draft,
                                verify_bound_draft)
-from .evidence_binding import (export_research_evidence,
+from .evidence_binding import (compile_live_evidence,
+                               export_research_evidence,
                                render_research_evidence,
                                verify_research_evidence)
+from .manuscript_gate import (GATE_FAILED, PASSED,
+                              load_known_manuscript_context,
+                              manuscript_body_text,
+                              validate_manuscript_writing)
 
 
 def _draft_root(project_dir):
@@ -137,3 +142,86 @@ def create_workbench_bound_draft(project_dir, run_dir, spec):
             "manuscript_path": str(draft / "manuscript.md"),
             "manuscript": (draft / "manuscript.md").read_text(encoding="utf-8"),
             "publication_attested": False}
+
+
+def _cited_kind(token: str) -> str:
+    if token.startswith("OBS-"):
+        return "observation"
+    if token.startswith("DIAG-"):
+        return "diagnostic"
+    if token.startswith("LIT-"):
+        return "literature"
+    if token.startswith("SCOOP-"):
+        return "scoop"
+    if token.startswith("FT-"):
+        return "fulltext"
+    if token.startswith("clm_"):
+        return "claim"
+    return "unknown"
+
+
+def compile_live_draft_preview(project_dir, run_dir, manuscript_or_text) -> dict:
+    """Stateless, zero-write live draft compilation and writing gate evaluation."""
+    if isinstance(manuscript_or_text, str):
+        body_text = manuscript_or_text
+    elif isinstance(manuscript_or_text, dict):
+        if "text" in manuscript_or_text and "sections" not in manuscript_or_text:
+            raw_text = manuscript_or_text.get("text")
+            if not isinstance(raw_text, str):
+                raise ProtocolError("草稿预览 text 必须是字符串")
+            body_text = raw_text
+        else:
+            body_text = manuscript_body_text(manuscript_or_text)
+    else:
+        raise ProtocolError("草稿预览输入必须是文本或 manuscript 对象")
+
+    live_evidence = compile_live_evidence(
+        project_dir, run_dir, draft_mode="in_progress_live"
+    )
+    ctx = load_known_manuscript_context(project_dir, run_dirs=(run_dir,))
+    liveness_by_id = dict(ctx.get("liveness_by_id") or {})
+    for k, v in (live_evidence.get("liveness_by_id") or {}).items():
+        liveness_by_id.setdefault(k, v)
+    if not live_evidence.get("integrity_ok") or live_evidence.get("global_liveness") == "integrity_locked":
+        liveness_by_id["__global__"] = "integrity_locked"
+
+    authoritative_values = ctx.get("authoritative_values") or {}
+    gate_result = validate_manuscript_writing(
+        body_text,
+        known_ids=ctx.get("known_ids") or (),
+        authoritative_values=authoritative_values,
+        liveness_by_id=liveness_by_id,
+    )
+
+    cited_details = []
+    for cid in gate_result.get("cited_context_ids") or []:
+        cited_details.append({
+            "id": cid,
+            "kind": _cited_kind(cid),
+            "liveness": liveness_by_id.get(cid),
+            "authoritative": authoritative_values.get(cid),
+        })
+
+    integrity_locked = (
+        not live_evidence.get("integrity_ok")
+        or live_evidence.get("global_liveness") == "integrity_locked"
+    )
+    if integrity_locked:
+        status = "integrity_locked"
+        ok = False
+    elif not gate_result.get("passed"):
+        status = GATE_FAILED
+        ok = False
+    else:
+        status = PASSED
+        ok = True
+
+    return {
+        "ok": ok,
+        "status": status,
+        "gate_result": gate_result,
+        "live_evidence": live_evidence,
+        "liveness_summary": live_evidence.get("liveness_summary"),
+        "global_liveness": live_evidence.get("global_liveness"),
+        "cited_details": cited_details,
+    }

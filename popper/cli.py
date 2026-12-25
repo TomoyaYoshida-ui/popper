@@ -238,6 +238,8 @@ def main(argv=None):
     bundle_export.add_argument("run_dir", type=Path)
     bundle_export.add_argument("out_path", type=Path)
     bundle_export.add_argument("--format", choices=("zip", "dir"), default="zip")
+    bundle_export.add_argument("--bundle-version", choices=("v1", "v2"), default="v1",
+                               help="Proof Bundle 格式版本（v1 默认兼容；v2 含诊断与演化旁路表）")
     bundle_export.add_argument("--manuscript-json", type=Path, default=None)
     bundle_export.add_argument("--sign-key", type=Path, default=None,
                                help="可选 Ed25519 私钥 PEM 文件，用于签名 Proof Bundle")
@@ -1133,6 +1135,7 @@ def main(argv=None):
                         format=args.format,
                         manuscript_json=args.manuscript_json,
                         signing_private_key_pem=sign_pem,
+                        bundle_version=args.bundle_version,
                     )
                 else:
                     pub_pem = (
