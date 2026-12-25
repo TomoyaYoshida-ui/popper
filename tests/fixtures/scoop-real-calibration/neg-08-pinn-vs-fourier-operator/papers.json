@@ -1,0 +1,9 @@
+[
+  {
+    "doi": "10.calibration/neg-08",
+    "title": "Resolution-invariant Fourier neural operators for turbulent fluid surrogates",
+    "abstract": "We learn mesh-independent Navier-Stokes PDE solution maps by parameterizing integral kernels directly in truncated Fourier frequency space.",
+    "url": "https://calibration.example/neg-08.pdf",
+    "year": 2024
+  }
+]

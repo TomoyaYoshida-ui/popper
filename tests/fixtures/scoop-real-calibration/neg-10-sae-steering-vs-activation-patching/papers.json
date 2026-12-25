@@ -1,0 +1,9 @@
+[
+  {
+    "doi": "10.calibration/neg-10",
+    "title": "Causal activation path patching for transformer factual recall localization",
+    "abstract": "We localize factual recall circuits in pretrained transformers by swapping intermediate attention head outputs between clean and corrupted prompts.",
+    "url": "https://calibration.example/neg-10.pdf",
+    "year": 2024
+  }
+]

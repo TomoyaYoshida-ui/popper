@@ -1,0 +1,11 @@
+{
+  "papers": [
+    {
+      "doi": "10.calibration/neg-06",
+      "title": "Ridge-augmented synthetic control weighting for panel policy evaluation",
+      "abstract": "We estimate observational treatment effects in staggered panel policies by solving simplex-constrained convex donor unit weights.",
+      "url": "https://calibration.example/neg-06.pdf",
+      "year": 2024
+    }
+  ]
+}

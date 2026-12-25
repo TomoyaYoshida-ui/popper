@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Tight Renyi privacy accounting for decentralized medical imaging via per-sample gradient clipping",
+    "core_mechanism": "Clip individual sample backpropagated gradients to L2 norm C and inject calibrated Gaussian noise before optimizer steps",
+    "key_insight": "Increasing the noise multiplier sigma tightens epsilon-delta Renyi divergence bounds at fixed batch sampling rate",
+    "application_domain": "Tight Renyi privacy accounting for decentralized medical imaging via per-sample gradient clipping"
+  },
+  "queries": [
+    "Tight Renyi privacy accounting for decentralized medical imaging via per-sample gradient clipping",
+    "Clip individual sample backpropagated gradients to L2 norm C and inject calibrated Gaussian noise before optimizer steps",
+    "Increasing the noise multiplier sigma tightens epsilon-delta Renyi divergence bounds at fixed batch sampling rate"
+  ]
+}

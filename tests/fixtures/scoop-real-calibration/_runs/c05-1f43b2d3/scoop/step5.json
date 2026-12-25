@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-91be7008c0ac",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c05-1f43b2d3\\scoop\\papers\\P-91be7008c0ac.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c05-1f43b2d3\\scoop\\papers\\P-91be7008c0ac.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-06.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "partial",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-91be7008c0ac",
+      "closest_passage": "Instead of relying on external instrumental variables or two-stage conditional density estimation, our estimator constructs a counterfactual trajectory for the treated unit as a convex combination of untreated donor regions matched over pre-intervention outcomes."
+    }
+  ]
+}

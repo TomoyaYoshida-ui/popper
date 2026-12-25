@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Nonlinear policy effect estimation via kernelized two-stage deep instrumental variables",
+    "core_mechanism": "Fit conditional treatment density in stage one using valid exogenous instruments and regress outcome on predicted treatment moments",
+    "key_insight": "Weak instrument F-statistics below ten inflate second-stage variance and bias local average treatment estimates",
+    "application_domain": "Nonlinear policy effect estimation via kernelized two-stage deep instrumental variables"
+  },
+  "queries": [
+    "Nonlinear policy effect estimation via kernelized two-stage deep instrumental variables",
+    "Fit conditional treatment density in stage one using valid exogenous instruments and regress outcome on predicted treatm",
+    "Weak instrument F-statistics below ten inflate second-stage variance and bias local average treatment estimates"
+  ]
+}

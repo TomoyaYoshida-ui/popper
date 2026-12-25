@@ -1,0 +1,27 @@
+{
+  "status": "completed",
+  "fulltext_policy": "public-pdf-v2",
+  "level": 1,
+  "label": "Full Overlap",
+  "delta": "Fixture delta sentence distinguishing candidate from prior.",
+  "closest_paper_id": "P-c876db010f65",
+  "candidate_path": "phase3_revise\\final_candidate.json",
+  "candidate_sha256": "628cb9877d82dd28434119b2a1abd8c9e3a2ee364ac432075383e57165ad8fe2",
+  "comparisons": [
+    {
+      "paper_id": "P-c876db010f65",
+      "axis_matches": {
+        "problem_framing": "match",
+        "core_mechanism": "match",
+        "key_insight": "match",
+        "application_domain": "match"
+      },
+      "axes_matching": 4,
+      "level": 1
+    }
+  ],
+  "search_sha256": "01380e758dd7112ae400c8892f444939f67461a2458d4dca46c61fb2dcdca1fe",
+  "fulltext_sha256": [
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  ]
+}

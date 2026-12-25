@@ -1,0 +1,6 @@
+{
+  "material_overlap": true,
+  "domain": "uncertainty_quantification",
+  "overlap_type": "material_mechanism_and_insight_overlap",
+  "provenance_note": "Positive calibration: both use likelihood-ratio weighted split conformal quantile recalibration under covariate shift."
+}

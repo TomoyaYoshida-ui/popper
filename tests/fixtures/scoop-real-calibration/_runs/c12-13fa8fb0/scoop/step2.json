@@ -1,0 +1,11 @@
+{
+  "papers": [
+    {
+      "doi": "10.calibration/pos-03",
+      "title": "Single-use cryptographic holdout seals for leakage-proof hypothesis confirmation",
+      "abstract": "We prevent adaptive overfitting by sealing confirmation splits under cryptographic manifests that permit exactly one unsealing execution after dev finalist freezing.",
+      "url": "https://calibration.example/pos-03.pdf",
+      "year": 2025
+    }
+  ]
+}

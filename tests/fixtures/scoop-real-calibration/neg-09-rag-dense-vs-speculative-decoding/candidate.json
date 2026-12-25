@@ -1,0 +1,5 @@
+{
+  "title": "Grounded long-context question answering via dual-encoder HNSW passage retrieval",
+  "core_mechanism": "Encode corpus chunks into dense vector indexes with contrastive bi-encoders and prepend top-k cosine passages before decoding",
+  "falsification_prediction": "Replacing retrieved passages with random distractors drops factual citation precision by over thirty points"
+}

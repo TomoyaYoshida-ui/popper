@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "database_indexing",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both target key-value storage tail latency; learned CDF B-tree splines vs LSM-tree compaction scheduling."
+}

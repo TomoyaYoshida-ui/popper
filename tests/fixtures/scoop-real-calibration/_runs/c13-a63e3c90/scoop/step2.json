@@ -1,0 +1,11 @@
+{
+  "papers": [
+    {
+      "doi": "10.calibration/pos-04",
+      "title": "Spectral Laplacian Kron coarsening with Fiedler eigenvectors for molecular graphs",
+      "abstract": "We preserve global ring topology in molecular property prediction by coarsening graphs via Kron reduction on low-frequency Fiedler eigenvectors of the normalized graph Laplacian.",
+      "url": "https://calibration.example/pos-04.pdf",
+      "year": 2024
+    }
+  ]
+}

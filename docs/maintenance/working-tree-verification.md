@@ -173,6 +173,28 @@
 | 后端全量 `python -m pytest -q --tb=line` | **2081 passed**, **33 skipped**, 764 subtests passed（**0 failed**，0 warnings）。 |
 | 独立复跑 M6 新增 3 后端测试文件（`test_living_claim_compiler` / `test_proof_bundle_v2_and_http` / `test_challenger_m6_probes`） | **23 passed**（**0 failed**，71.7s；含 10/10 对抗探针）。 |
 
+---
+
+## 2026-12-26：M7（Leap 4）长程自主闭环评测基准、双消融对照与 `real_novelty_fpr` 标定验收
+
+**实现范围**（分支 `autopilot`，基于 `96db96a`）：
+- Tier-1 离线对抗、崩溃恢复与协议遵守验证套件：`evaluation/run_tier1_adversarial_suite.py`、`tests/test_m7_tier1_suite.py`。
+- Tier-2/3 长程自主闭环评测与双消融对照：`popper/research/long_horizon_benchmark.py`、`evaluation/run_transfer_pilot_v3.py`、`scripts/run_long_horizon_eval.py`、`tests/test_m7_long_horizon_eval.py`（并在 `controller.py`/`runtime.py` 增加默认关闭的 `allow_diagnostic_free_evolution: bool = False` 消融开关，保留 `--live` 多模型与 Linux/WSL2 `strict_sandbox_v2` 入口）。
+- `real_novelty_fpr` 标定闭合：`popper/scoop_measure.py`、`tests/fixtures/scoop-real-calibration/`（16 条标定样本覆盖 14 组独立论文/候选对）、`tests/test_m7_real_novelty_fpr.py`（保持 `tests/fixtures/scoop-controlled` 向后兼容）。
+- 验收与对抗探针：`tests/test_m7_acceptance.py`、`tests/test_m7_challenger_probes.py`。
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| Tier-1 离线对抗套件 `evaluation/run_tier1_adversarial_suite.py` | 退出码 `0`，6 大类 **32/32** 检查全部通过（非法状态转移 8/8、空改/死代码 6/6、holdout 零泄漏 4/4、崩溃恢复幂等 3/3、Proof Bundle v1/v2 篡改检测 8/8、协议遵守/投毒拦截 3/3）。 |
+| Tier-2/3 全量离线长程基准 `scripts/run_long_horizon_eval.py --offline` | 退出码 `0`，**96 cells**，`gate_passed: true`，96/96 Proof Bundle v2 验真；`full_v3`（`revision_rate=1.0`, `post_refutation_recovery=1.0`, `confirmation_pass_rate=1.0`）对比 `fixed_queue`（`0.0 / 0.0 / 0.0`）与 `no_diagnostics`（`1.0 / 0.0 / 0.0`）；三组零假设 FDR 均为 **`0/20 = 0.0 <= 0.05`**。 |
+| Scoop 查新标定 `popper experiment evaluate scoop-fpr tests/fixtures/scoop-real-calibration` | 退出码 `0`，**`real_novelty_fpr = 0.0`**（0/10 <= 0.10）、`positive_recall = 1.0`（4/4）、`adversarial_scoop_overlap_fpr = 1.0`（2/2），`gate.passed: true`。 |
+| 后端全量 `python -m pytest -q --tb=line` | **2107 passed**, **33 skipped**, 764 subtests passed（**0 failed**）。 |
+| 前端全量 `cd frontend && npm test`（vitest run） | **28 files / 184 tests passed**（**0 failed**）。 |
+| 独立复跑 M7 新增 5 测试文件（`test_m7_tier1_suite` / `test_m7_long_horizon_eval` / `test_m7_real_novelty_fpr` / `test_m7_acceptance` / `test_m7_challenger_probes`） | **26 passed**（**0 failed**，871.9s）。 |
+
+> 边界说明：本轮 M7 96 cells 基准与 Scoop 标定在 Windows 宿主机以确定性离线仿真模式完成（零外部 LLM 计费调用）；真实多模型家族与 Linux/WSL2 `strict_sandbox_v2` 实测可通过 `scripts/run_long_horizon_eval.py --live` 与 `evaluation/run_transfer_pilot_v3.py` 入口在联网/Linux 环境按需触发。
+
+
 
 
 

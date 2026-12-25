@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Memory-efficient large language model adaptation with dynamic singular-value LoRA rank gating",
+    "core_mechanism": "Freeze pretrained weight matrices and learn per-layer low-rank SVD adapter factors pruned by singular-value magnitude",
+    "key_insight": "Zeroing adapter singular values below the sparsity threshold reduces trainable optimizer memory without degrading fine-tuning loss",
+    "application_domain": "Memory-efficient large language model adaptation with dynamic singular-value LoRA rank gating"
+  },
+  "queries": [
+    "Memory-efficient large language model adaptation with dynamic singular-value LoRA rank gating",
+    "Freeze pretrained weight matrices and learn per-layer low-rank SVD adapter factors pruned by singular-value magnitude",
+    "Zeroing adapter singular values below the sparsity threshold reduces trainable optimizer memory without degrading fine-t"
+  ]
+}

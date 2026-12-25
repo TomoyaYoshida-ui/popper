@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "causal_inference",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both estimate observational policy treatment effects; two-stage deep IV vs simplex-penalized synthetic control."
+}

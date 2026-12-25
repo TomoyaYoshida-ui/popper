@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Distribution-free clinical risk intervals via adaptive split conformal calibration",
+    "core_mechanism": "Rank nonconformity residuals on a held-out calibration split using weighted empirical quantiles under covariate shift",
+    "key_insight": "If calibration exchangeability is broken without density-ratio reweighting, marginal empirical coverage falls below 1 minus alpha",
+    "application_domain": "Distribution-free clinical risk intervals via adaptive split conformal calibration"
+  },
+  "queries": [
+    "Distribution-free clinical risk intervals via adaptive split conformal calibration",
+    "Rank nonconformity residuals on a held-out calibration split using weighted empirical quantiles under covariate shift",
+    "If calibration exchangeability is broken without density-ratio reweighting, marginal empirical coverage falls below 1 mi"
+  ]
+}

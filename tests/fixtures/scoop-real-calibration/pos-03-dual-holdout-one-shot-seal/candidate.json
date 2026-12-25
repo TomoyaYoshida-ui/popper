@@ -1,0 +1,5 @@
+{
+  "title": "Leakage-proof hypothesis confirmation with single-use cryptographic holdout seals",
+  "core_mechanism": "Seal held-out confirmation splits under cryptographic manifests and allow exactly one unsealing execution after dev finalist freezing",
+  "falsification_prediction": "Attempting a second confirmation evaluation after finalist freezing must fail protocol integrity and prevent metric inflation"
+}

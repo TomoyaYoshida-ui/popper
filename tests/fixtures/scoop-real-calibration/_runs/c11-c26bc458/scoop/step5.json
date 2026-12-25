@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-7873a4413382",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c11-c26bc458\\scoop\\papers\\P-7873a4413382.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c11-c26bc458\\scoop\\papers\\P-7873a4413382.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/pos-02.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "match",
+        "core_mechanism": "match",
+        "key_insight": "match",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-7873a4413382",
+      "closest_passage": "Crucially, evicting high-cumulative-attention heavy-hitter tokens instead of low-score keys severely degrades long-context recall and multi-needle accuracy, whereas preserving heavy hitters maintains near-lossless perplexity at twenty percent cache budget."
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+{"core_mechanism":"Compute normalized pairwise attention coefficients over incident covalent bond features via leaky-ReLU softmax message passing","falsification_prediction":"Ablating bond-type key embeddings collapses attention entropy and worsens test MAE on scaffold splits","title":"Molecular solubility prediction using bond-conditioned multi-head graph attention"}

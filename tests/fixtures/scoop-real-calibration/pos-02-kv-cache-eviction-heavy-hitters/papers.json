@@ -1,0 +1,9 @@
+[
+  {
+    "doi": "10.calibration/pos-02",
+    "title": "Heavy-hitter KV-cache eviction via cumulative attention scoring in autoregressive decoding",
+    "abstract": "We bound decoding cache memory by retaining recent sliding-window tokens alongside heavy-hitter KV entries selected by cumulative normalized attention scores.",
+    "url": "https://calibration.example/pos-02.pdf",
+    "year": 2024
+  }
+]

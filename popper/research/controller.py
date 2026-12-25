@@ -1272,12 +1272,19 @@ class ResearchController:
 
     def planning_runtime(self, *, session_id='default', profile='evidence_driven',
                          max_experiments=None, max_decisions=9,
-                         synthesis_reserve_steps=None):
+                         synthesis_reserve_steps=None,
+                         allow_diagnostic_free_evolution: bool = False):
         """Shared typed planning boundary; it never authorizes confirmation."""
+        if type(allow_diagnostic_free_evolution) is not bool:
+            raise ProtocolError("allow_diagnostic_free_evolution must be a bool (必须是布尔值)")
         from .runtime import ResearchRuntime
+        kwargs = {}
+        if allow_diagnostic_free_evolution:
+            kwargs['allow_diagnostic_free_evolution'] = True
         return ResearchRuntime(self, session_id=session_id, profile=profile,
                                max_experiments=max_experiments, max_decisions=max_decisions,
-                               synthesis_reserve_steps=synthesis_reserve_steps)
+                               synthesis_reserve_steps=synthesis_reserve_steps,
+                               **kwargs)
 
     def revise_registered_hypothesis(self, hypothesis_id, *, mechanism, applicability,
                                      predictions, evidence_refs, expected_version):
@@ -2140,9 +2147,12 @@ class ResearchController:
 
     def evolve_open_hypothesis(self, proposal, *, expected_version: int,
                                sandboxed: bool = True, parent_revision_id: str | None = None,
-                               should_cancel=None) -> dict:
+                               should_cancel=None,
+                               allow_diagnostic_free_evolution: bool = False) -> dict:
         """Create, freeze, execute in sandbox, and independently score an evolved hypothesis."""
         self._require_writable()
+        if type(allow_diagnostic_free_evolution) is not bool:
+            raise ProtocolError("allow_diagnostic_free_evolution must be a bool (必须是布尔值)")
         if not sandboxed:
             raise ProtocolError("自主生成代码只能使用 --sandbox，不能 trusted-local 执行")
         self._require_sandbox_backend()
@@ -2221,7 +2231,8 @@ class ResearchController:
             }
         )
         if (
-            (parent_has_diag or parent_has_failed_run or parent_has_judgment or parent_status_requires_diag)
+            not allow_diagnostic_free_evolution
+            and (parent_has_diag or parent_has_failed_run or parent_has_judgment or parent_status_requires_diag)
             and not proposal.diagnostic_refs
         ):
             err = ProtocolError("基于已有诊断或失败/未决假设进化时必须引用 diagnostic_refs")

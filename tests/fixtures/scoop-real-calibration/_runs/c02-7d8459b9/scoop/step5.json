@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-d25d09440bbb",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c02-7d8459b9\\scoop\\papers\\P-d25d09440bbb.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c02-7d8459b9\\scoop\\papers\\P-d25d09440bbb.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-03.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "differ",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-d25d09440bbb",
+      "closest_passage": "Our architecture addresses privacy-preserving distributed optimization by partitioning the convolutional backbone at a shallow client-side cut layer and transmitting only smashed intermediate feature maps to a central aggregation server."
+    }
+  ]
+}

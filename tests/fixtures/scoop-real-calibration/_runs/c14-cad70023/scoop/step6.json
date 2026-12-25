@@ -1,0 +1,16 @@
+{
+  "comparisons": [
+    {
+      "paper_id": "P-c876db010f65",
+      "axis_matches": {
+        "problem_framing": "match",
+        "core_mechanism": "match",
+        "key_insight": "match",
+        "application_domain": "match"
+      },
+      "axes_matching": 4,
+      "level": 1
+    }
+  ],
+  "closest_paper_id": "P-c876db010f65"
+}

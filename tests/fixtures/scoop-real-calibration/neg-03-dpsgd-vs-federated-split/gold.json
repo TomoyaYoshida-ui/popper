@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "privacy_preserving_ml",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both target privacy-preserving distributed training; DP-SGD gradient clipping vs federated split activation masking."
+}

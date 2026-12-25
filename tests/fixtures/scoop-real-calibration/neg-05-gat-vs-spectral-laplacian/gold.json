@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "molecular_gnn",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both target molecular property GNNs; multi-head edge attention vs spectral Chebyshev Laplacian pooling."
+}

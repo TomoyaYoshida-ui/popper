@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "mechanistic_interpretability",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both study transformer circuit interpretability; sparse autoencoder dictionary steering vs causal path patching."
+}

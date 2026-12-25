@@ -1,0 +1,6 @@
+{
+  "material_overlap": true,
+  "domain": "molecular_gnn",
+  "overlap_type": "material_mechanism_and_insight_overlap",
+  "provenance_note": "Positive calibration: both use Fiedler-vector spectral Laplacian Kron coarsening for multi-scale molecular pooling."
+}

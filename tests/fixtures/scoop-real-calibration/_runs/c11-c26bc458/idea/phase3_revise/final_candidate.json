@@ -1,0 +1,1 @@
+{"core_mechanism":"Retain recent sliding-window tokens alongside heavy-hitter KV entries ranked by cumulative normalized attention scores","falsification_prediction":"Evicting high-cumulative-attention heavy-hitter tokens instead of low-score keys severely degrades long-context recall","title":"Heavy-hitter cumulative attention KV-cache eviction for bounded-memory LLM decoding"}

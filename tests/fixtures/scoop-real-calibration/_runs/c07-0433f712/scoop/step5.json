@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-27867cd929e3",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c07-0433f712\\scoop\\papers\\P-27867cd929e3.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c07-0433f712\\scoop\\papers\\P-27867cd929e3.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-08.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "partial",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-27867cd929e3",
+      "closest_passage": "Unlike physics-informed neural networks that evaluate pointwise partial derivatives via automatic differentiation at collocation coordinates, our operator learns direct mappings between infinite-dimensional function spaces on uniform grids."
+    }
+  ]
+}

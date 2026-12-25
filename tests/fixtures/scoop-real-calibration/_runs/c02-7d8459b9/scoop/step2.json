@@ -1,0 +1,11 @@
+{
+  "papers": [
+    {
+      "doi": "10.calibration/neg-03",
+      "title": "Split-layer activation masking for privacy-preserving federated medical imaging",
+      "abstract": "We protect patient imaging privacy across hospital silos by partitioning neural architectures at an intermediate cut layer with randomized orthogonal projections.",
+      "url": "https://calibration.example/neg-03.pdf",
+      "year": 2024
+    }
+  ]
+}

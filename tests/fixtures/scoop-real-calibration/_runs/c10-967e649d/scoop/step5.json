@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-4640d864fa2c",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c10-967e649d\\scoop\\papers\\P-4640d864fa2c.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c10-967e649d\\scoop\\papers\\P-4640d864fa2c.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/pos-01.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "match",
+        "core_mechanism": "match",
+        "key_insight": "match",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-4640d864fa2c",
+      "closest_passage": "When likelihood-ratio density weights are omitted under covariate shift, empirical coverage drops below target 1 minus alpha across shifted test cohorts, whereas weighted quantile recalibration restores finite-sample coverage guarantees."
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-a728915b6999",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c04-6cdc164f\\scoop\\papers\\P-a728915b6999.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c04-6cdc164f\\scoop\\papers\\P-a728915b6999.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-05.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "differ",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-a728915b6999",
+      "closest_passage": "Instead of computing anisotropic attention weights along individual covalent edges, our spectral architecture operates directly on the symmetric normalized graph Laplacian matrix via truncated K-order Chebyshev polynomial convolutions."
+    }
+  ]
+}

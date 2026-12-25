@@ -1,0 +1,9 @@
+[
+  {
+    "doi": "10.calibration/neg-09",
+    "title": "Lossless speculative draft verification for low-latency long-context LLM decoding",
+    "abstract": "We accelerate long-context large language model serving by verifying multi-token draft continuations in parallel against the target verifier.",
+    "url": "https://calibration.example/neg-09.pdf",
+    "year": 2025
+  }
+]

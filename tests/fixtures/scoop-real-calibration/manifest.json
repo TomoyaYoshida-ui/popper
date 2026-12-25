@@ -1,0 +1,74 @@
+{
+  "schema": "scoop-real-calibration-1.0",
+  "corpus_version": "1.0",
+  "provenance": "Curated 14-pair scientific/ML novelty calibration corpus (16 manifest evaluations: 10 same-domain near-miss non-overlap pairs, 4 material-overlap positive pairs, and 2 adversarial_partial sensitivity probes). Each case supplies candidate.json, papers.json, >=300-char structured fulltext/<paper_id>.txt, and blind-isolated gold.json.",
+  "boundary_notes": "Offline deterministic calibration benchmark: evaluates blind lexical/n-gram/axis evaluator calibrated_text_evaluator + quote_binding without external MaaS/LLM API calls. Does not substitute for live multi-model scoop-run audits on open web PDF corpora.",
+  "cases": [
+    {
+      "id": "neg-01-conformal-vs-bayesian-ensemble",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-02-lora-rank-vs-kv-quantization",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-03-dpsgd-vs-federated-split",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-04-learned-btree-vs-lsm-compaction",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-05-gat-vs-spectral-laplacian",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-06-causal-iv-vs-synthetic-control",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-07-cql-vs-behavior-cloning",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-08-pinn-vs-fourier-operator",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-09-rag-dense-vs-speculative-decoding",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-10-sae-steering-vs-activation-patching",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "pos-01-split-conformal-shift",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "pos-02-kv-cache-eviction-heavy-hitters",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "pos-03-dual-holdout-one-shot-seal",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "pos-04-spectral-laplacian-coarsening",
+      "llm_profile": "calibrated_text_evaluator"
+    },
+    {
+      "id": "neg-01-conformal-vs-bayesian-ensemble-adv",
+      "case_dir": "neg-01-conformal-vs-bayesian-ensemble",
+      "llm_profile": "adversarial_partial"
+    },
+    {
+      "id": "neg-02-lora-rank-vs-kv-quantization-adv",
+      "case_dir": "neg-02-lora-rank-vs-kv-quantization",
+      "llm_profile": "adversarial_partial"
+    }
+  ]
+}

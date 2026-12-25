@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "uncertainty_quantification",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both target clinical tabular risk uncertainty; conformal quantile calibration vs deep Bayesian ensemble."
+}

@@ -1,0 +1,6 @@
+{
+  "material_overlap": true,
+  "domain": "research_integrity_kernels",
+  "overlap_type": "material_mechanism_and_insight_overlap",
+  "provenance_note": "Positive calibration: both enforce single-use cryptographic confirmation sealing with dev/confirmation isolation."
+}

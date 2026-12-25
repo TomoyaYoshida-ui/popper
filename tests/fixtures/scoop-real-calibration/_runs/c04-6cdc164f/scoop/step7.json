@@ -1,0 +1,27 @@
+{
+  "status": "completed",
+  "fulltext_policy": "public-pdf-v2",
+  "level": 5,
+  "label": "No Overlap",
+  "delta": "Blind calibrated axis evaluation distinguishes the candidate mechanism and falsification prediction from prior literature.",
+  "closest_paper_id": "P-a728915b6999",
+  "candidate_path": "phase3_revise\\final_candidate.json",
+  "candidate_sha256": "fd306ad0711105bd50ea857bb335ecd07dea6092b8a6c271dfcfdff264cfc115",
+  "comparisons": [
+    {
+      "paper_id": "P-a728915b6999",
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "differ",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "axes_matching": 0,
+      "level": 5
+    }
+  ],
+  "search_sha256": "c8f93f9f1ec996f9cb796310077a45b198bb7dd09e6c2e9432fc3d885bba15ae",
+  "fulltext_sha256": [
+    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  ]
+}

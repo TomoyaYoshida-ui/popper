@@ -52,7 +52,8 @@ from .scoop_context import (SCOOP_CLAIM_FIELDS, SCOOP_KINDS, ScoopClaim,
 class ResearchRuntime:
     def __init__(self, controller, *, session_id='default', profile='evidence_driven',
                  max_experiments=None, max_decisions=9,
-                 synthesis_reserve_steps: int | None = None):
+                 synthesis_reserve_steps: int | None = None,
+                 allow_diagnostic_free_evolution: bool = False):
         self.controller = controller
         self.store = controller.store
         self.study_id = controller.manifest['study_id']
@@ -63,6 +64,9 @@ class ResearchRuntime:
             raise ProtocolError('Runtime session identity is required')
         if profile not in {'fixed_queue', 'generic_iteration', 'evidence_driven'}:
             raise ProtocolError('Unknown planning profile')
+        if type(allow_diagnostic_free_evolution) is not bool:
+            raise ProtocolError('allow_diagnostic_free_evolution must be a bool')
+        self.allow_diagnostic_free_evolution = allow_diagnostic_free_evolution
         self.profile = profile
         cap = self.adapter.spec['budget']
         self.max_experiments = cap if max_experiments is None else max_experiments
@@ -92,6 +96,8 @@ class ResearchRuntime:
         }
         if is_open or self.synthesis_reserve_steps > 0:
             binding['synthesis_reserve_steps'] = self.synthesis_reserve_steps
+        if self.allow_diagnostic_free_evolution:
+            binding['allow_diagnostic_free_evolution'] = True
         old = self._record('session', 'binding')
         if old and old['body'] != binding:
             raise ProtocolError('Runtime session binding changed; cannot resume')
@@ -100,13 +106,17 @@ class ResearchRuntime:
 
     @classmethod
     def preview_context(cls, controller, *, profile='evidence_driven',
-                        trusted_local=False, sandboxed=True):
+                        trusted_local=False, sandboxed=True,
+                        allow_diagnostic_free_evolution: bool = False):
         """Read the same context without opening a session or writing receipts."""
         if profile not in {'fixed_queue', 'generic_iteration', 'evidence_driven'}:
             raise ProtocolError('Unknown planning profile')
+        if type(allow_diagnostic_free_evolution) is not bool:
+            raise ProtocolError('allow_diagnostic_free_evolution must be a bool')
         runtime = object.__new__(cls)
         runtime.controller, runtime.store = controller, controller.store
         runtime.study_id, runtime.profile = controller.manifest['study_id'], profile
+        runtime.allow_diagnostic_free_evolution = allow_diagnostic_free_evolution
         runtime.adapter = project_adapter_for(controller)
         runtime.adapter.preflight()
         runtime.max_experiments = runtime.adapter.spec['budget']
@@ -412,12 +422,25 @@ class ResearchRuntime:
             if not c['executed'] and not c.get('failed_execution')
         ]
         available_obs_refs = sorted({ref for item in raw for ref in item['evidence_refs']})
-        diagnostics_ctx = project_diagnostics_context(getattr(self.controller, 'run_dir', None))
-        diag_entries = diagnostics_ctx.get('entries') or []
-        available_diag_refs = [
-            e['diag_id'] for e in diag_entries
-            if isinstance(e, dict) and isinstance(e.get('diag_id'), str)
-        ]
+        suppress_diag = bool(getattr(self, 'allow_diagnostic_free_evolution', False))
+        if suppress_diag:
+            diagnostics_ctx = {
+                'schema': 'research-diagnostics-context/v1',
+                'trust': 'unverified_diagnostic_attribution',
+                'cannot_substitute_for_observation_or_claim': True,
+                'entries': [],
+                'truncated': False,
+                'suppressed_by_ablation': True,
+            }
+            diag_entries = []
+            available_diag_refs = []
+        else:
+            diagnostics_ctx = project_diagnostics_context(getattr(self.controller, 'run_dir', None))
+            diag_entries = diagnostics_ctx.get('entries') or []
+            available_diag_refs = [
+                e['diag_id'] for e in diag_entries
+                if isinstance(e, dict) and isinstance(e.get('diag_id'), str)
+            ]
         if is_open:
             diag_hids = {
                 e.get('hypothesis_id') for e in diag_entries
@@ -515,21 +538,43 @@ class ResearchRuntime:
                 },
             }
         explicit_index = getattr(self.controller, 'knowledge_index_path', None)
-        evolution_lineage = project_study_evolution_context(
-            self.store,
-            getattr(self.controller, 'run_dir', None),
-            self.study_id,
-            dev_split_active=dev_split_active,
-        )
-        retrieval_priors = query_knowledge_priors(
-            self.study_id,
-            run_dir=getattr(self.controller, 'run_dir', None),
-            manifest=getattr(self.controller, 'manifest', None),
-            store=self.store,
-            index_path=explicit_index,
-            objective=project.get('objective'),
-            family_id=(getattr(self.controller, 'manifest', None) or {}).get('family_id'),
-        )
+        if suppress_diag:
+            evolution_lineage = {
+                'schema': 'research-evolution-context/v1',
+                'trust': 'store_derived_dev_lineage',
+                'cannot_substitute_for_observation_or_claim': True,
+                'refuted_patterns': [],
+                'lineage_edges': [],
+                'avoid_repeating_signatures': [],
+                'truncated': False,
+                'suppressed_by_ablation': True,
+            }
+            retrieval_priors = {
+                'schema': 'research-retrieval-priors/v1',
+                'trust': 'unverified_prior_memory',
+                'cannot_substitute_for_observation_or_claim': True,
+                'index_present': False,
+                'excluded_overlapping_studies': [],
+                'priors': [],
+                'truncated': False,
+                'suppressed_by_ablation': True,
+            }
+        else:
+            evolution_lineage = project_study_evolution_context(
+                self.store,
+                getattr(self.controller, 'run_dir', None),
+                self.study_id,
+                dev_split_active=dev_split_active,
+            )
+            retrieval_priors = query_knowledge_priors(
+                self.study_id,
+                run_dir=getattr(self.controller, 'run_dir', None),
+                manifest=getattr(self.controller, 'manifest', None),
+                store=self.store,
+                index_path=explicit_index,
+                objective=project.get('objective'),
+                family_id=(getattr(self.controller, 'manifest', None) or {}).get('family_id'),
+            )
         result = {'project': project, 'objective': project['objective'],
                   'primary_scope_id': project['primary_scope_id'], 'scopes': project['scopes'],
                   'scope_mapping': project['scope_mapping'],
@@ -764,7 +809,11 @@ class ResearchRuntime:
                     'inconclusive', 'contradicted_in_scope'
                 }:
                     parent_failed = True
-            if (parent_has_diag or parent_failed) and not action.diagnostic_refs:
+            if (
+                not getattr(self, 'allow_diagnostic_free_evolution', False)
+                and (parent_has_diag or parent_failed)
+                and not action.diagnostic_refs
+            ):
                 self._reject(
                     'Evolution from a diagnosed or failed/inconclusive hypothesis must cite diagnostic_refs',
                     'action.diagnostic_refs',
@@ -954,11 +1003,15 @@ class ResearchRuntime:
                 }
             else:
                 try:
+                    evolve_kwargs = {}
+                    if getattr(self, 'allow_diagnostic_free_evolution', False):
+                        evolve_kwargs['allow_diagnostic_free_evolution'] = True
                     executed = self.controller.evolve_open_hypothesis(
                         action,
                         expected_version=self.store.get('study', self.study_id)['state_version'],
                         sandboxed=True,
                         should_cancel=should_cancel,
+                        **evolve_kwargs,
                     )
                     extra_result_fields = {
                         'child_hypothesis_id': executed['hypothesis_id'],

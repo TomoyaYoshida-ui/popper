@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Molecular solubility prediction using bond-conditioned multi-head graph attention",
+    "core_mechanism": "Compute normalized pairwise attention coefficients over incident covalent bond features via leaky-ReLU softmax message passing",
+    "key_insight": "Ablating bond-type key embeddings collapses attention entropy and worsens test MAE on scaffold splits",
+    "application_domain": "Molecular solubility prediction using bond-conditioned multi-head graph attention"
+  },
+  "queries": [
+    "Molecular solubility prediction using bond-conditioned multi-head graph attention",
+    "Compute normalized pairwise attention coefficients over incident covalent bond features via leaky-ReLU softmax message p",
+    "Ablating bond-type key embeddings collapses attention entropy and worsens test MAE on scaffold splits"
+  ]
+}

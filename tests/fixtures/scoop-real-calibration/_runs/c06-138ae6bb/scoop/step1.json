@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Mitigating distributional shift in offline control through conservative Q-value regularization",
+    "core_mechanism": "Add a log-sum-exp Bellman penalty pushing down Q-values on out-of-distribution actions while pushing up dataset action values",
+    "key_insight": "Setting the conservative trade-off weight alpha to zero causes unbounded Q-value overestimation on unseen actions",
+    "application_domain": "Mitigating distributional shift in offline control through conservative Q-value regularization"
+  },
+  "queries": [
+    "Mitigating distributional shift in offline control through conservative Q-value regularization",
+    "Add a log-sum-exp Bellman penalty pushing down Q-values on out-of-distribution actions while pushing up dataset action v",
+    "Setting the conservative trade-off weight alpha to zero causes unbounded Q-value overestimation on unseen actions"
+  ]
+}

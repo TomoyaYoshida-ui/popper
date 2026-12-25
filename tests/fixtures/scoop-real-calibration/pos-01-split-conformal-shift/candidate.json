@@ -1,0 +1,5 @@
+{
+  "title": "Covariate-shifted clinical uncertainty via weighted split conformal quantile recalibration",
+  "core_mechanism": "Reweight held-out calibration nonconformity residuals using estimated likelihood-ratio density weights before weighted quantile selection",
+  "falsification_prediction": "If likelihood-ratio density weights are omitted under covariate shift, empirical coverage drops below target 1 minus alpha"
+}

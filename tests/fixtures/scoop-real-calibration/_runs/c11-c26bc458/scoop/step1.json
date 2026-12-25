@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Heavy-hitter cumulative attention KV-cache eviction for bounded-memory LLM decoding",
+    "core_mechanism": "Retain recent sliding-window tokens alongside heavy-hitter KV entries ranked by cumulative normalized attention scores",
+    "key_insight": "Evicting high-cumulative-attention heavy-hitter tokens instead of low-score keys severely degrades long-context recall",
+    "application_domain": "Heavy-hitter cumulative attention KV-cache eviction for bounded-memory LLM decoding"
+  },
+  "queries": [
+    "Heavy-hitter cumulative attention KV-cache eviction for bounded-memory LLM decoding",
+    "Retain recent sliding-window tokens alongside heavy-hitter KV entries ranked by cumulative normalized attention scores",
+    "Evicting high-cumulative-attention heavy-hitter tokens instead of low-score keys severely degrades long-context recall"
+  ]
+}

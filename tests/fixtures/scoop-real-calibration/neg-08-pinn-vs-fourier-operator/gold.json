@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "scientific_pde_surrogates",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both solve surrogate Navier-Stokes PDEs; automatic-diff PINN residual collocation vs Fourier spectral operator."
+}

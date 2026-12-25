@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-3e9f60be8509",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c06-138ae6bb\\scoop\\papers\\P-3e9f60be8509.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c06-138ae6bb\\scoop\\papers\\P-3e9f60be8509.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-07.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "differ",
+        "core_mechanism": "partial",
+        "key_insight": "differ",
+        "application_domain": "differ"
+      },
+      "assumptions_scope": "blind_text_eval:P-3e9f60be8509",
+      "closest_passage": "Rather than regularizing a Bellman critic with conservative log-sum-exp Q-value penalties, our pipeline completely removes temporal-difference value backup during policy optimization."
+    }
+  ]
+}

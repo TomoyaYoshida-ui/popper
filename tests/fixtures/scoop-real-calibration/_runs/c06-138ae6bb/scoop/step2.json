@@ -1,0 +1,11 @@
+{
+  "papers": [
+    {
+      "doi": "10.calibration/neg-07",
+      "title": "Expectile-filtered behavior cloning for deterministic offline robot manipulation",
+      "abstract": "We extract high-return policies from static demonstration logs via weighted supervised imitation without temporal-difference bootstrapping.",
+      "url": "https://calibration.example/neg-07.pdf",
+      "year": 2025
+    }
+  ]
+}

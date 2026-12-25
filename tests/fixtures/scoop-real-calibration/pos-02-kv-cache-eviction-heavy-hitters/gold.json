@@ -1,0 +1,6 @@
+{
+  "material_overlap": true,
+  "domain": "llm_efficiency",
+  "overlap_type": "material_mechanism_and_insight_overlap",
+  "provenance_note": "Positive calibration: both evict KV-cache tokens using cumulative attention heavy-hitter scores plus recent sliding window."
+}

@@ -1,0 +1,11 @@
+{
+  "papers": [
+    {
+      "doi": "10.calibration/neg-02",
+      "title": "Group-wise INT4 key-value cache quantization for long-context LLM serving",
+      "abstract": "We reduce inference GPU memory footprint of autoregressive large language models via per-channel outlier-aware INT4 KV-cache quantization.",
+      "url": "https://calibration.example/neg-02.pdf",
+      "year": 2025
+    }
+  ]
+}

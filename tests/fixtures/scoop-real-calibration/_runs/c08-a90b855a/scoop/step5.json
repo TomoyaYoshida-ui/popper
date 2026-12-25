@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-91b92d18ab26",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c08-a90b855a\\scoop\\papers\\P-91b92d18ab26.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c08-a90b855a\\scoop\\papers\\P-91b92d18ab26.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-09.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "partial",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-91b92d18ab26",
+      "closest_passage": "Rather than retrieving external passages from dense vector indexes or modifying prompt context composition, our serving engine pairs a lightweight 1B draft decoder with a 70B target verifier model."
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Multi-scale molecular property prediction with Fiedler spectral Laplacian Kron coarsening",
+    "core_mechanism": "Coarsen molecular graphs using Kron reduction on low-frequency Fiedler eigenvectors of the normalized graph Laplacian",
+    "key_insight": "Replacing spectral Kron coarsening with random node pooling loses long-range ring topology signals on polycyclic scaffolds",
+    "application_domain": "Multi-scale molecular property prediction with Fiedler spectral Laplacian Kron coarsening"
+  },
+  "queries": [
+    "Multi-scale molecular property prediction with Fiedler spectral Laplacian Kron coarsening",
+    "Coarsen molecular graphs using Kron reduction on low-frequency Fiedler eigenvectors of the normalized graph Laplacian",
+    "Replacing spectral Kron coarsening with random node pooling loses long-range ring topology signals on polycyclic scaffol"
+  ]
+}

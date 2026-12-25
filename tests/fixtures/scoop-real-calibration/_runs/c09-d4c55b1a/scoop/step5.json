@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-300da1f9ade4",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c09-d4c55b1a\\scoop\\papers\\P-300da1f9ade4.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c09-d4c55b1a\\scoop\\papers\\P-300da1f9ade4.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-10.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "differ",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-300da1f9ade4",
+      "closest_passage": "Instead of training unsupervised overcomplete dictionary autoencoders or clamping sparse latent features, we perform systematic counterfactual activation patching across paired clean and subject-corrupted prompts."
+    }
+  ]
+}

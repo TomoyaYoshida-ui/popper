@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-38728525699c",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c12-13fa8fb0\\scoop\\papers\\P-38728525699c.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c12-13fa8fb0\\scoop\\papers\\P-38728525699c.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/pos-03.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "match",
+        "core_mechanism": "match",
+        "key_insight": "match",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-38728525699c",
+      "closest_passage": "Our research kernel prevents adaptive leakage by sealing held-out confirmation splits under cryptographic manifests and allowing exactly one unsealing execution after dev finalist freezing."
+    }
+  ]
+}

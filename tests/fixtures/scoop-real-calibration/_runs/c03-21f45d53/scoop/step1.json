@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Tail-latency reduction in read-heavy key-value stores using piecewise linear CDF learned indexes",
+    "core_mechanism": "Replace upper B-tree internal nodes with monotone piecewise linear spline models predicting sorted page offsets",
+    "key_insight": "When key distributions contain abrupt skew jumps, bounded-error spline retraining restores O(1) last-mile binary search range",
+    "application_domain": "Tail-latency reduction in read-heavy key-value stores using piecewise linear CDF learned indexes"
+  },
+  "queries": [
+    "Tail-latency reduction in read-heavy key-value stores using piecewise linear CDF learned indexes",
+    "Replace upper B-tree internal nodes with monotone piecewise linear spline models predicting sorted page offsets",
+    "When key distributions contain abrupt skew jumps, bounded-error spline retraining restores O(1) last-mile binary search "
+  ]
+}

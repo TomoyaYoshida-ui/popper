@@ -1,0 +1,9 @@
+[
+  {
+    "doi": "10.calibration/neg-04",
+    "title": "Reinforcement-scheduled tiered compaction for low-tail-latency LSM key-value engines",
+    "abstract": "We stabilize write-intensive key-value storage tail latency by dynamically pacing SSTable compaction across leveled storage tiers.",
+    "url": "https://calibration.example/neg-04.pdf",
+    "year": 2024
+  }
+]

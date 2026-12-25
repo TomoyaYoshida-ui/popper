@@ -1,0 +1,11 @@
+{
+  "papers": [
+    {
+      "doi": "10.calibration/pos-01",
+      "title": "Weighted split conformal quantile recalibration under clinical covariate shift",
+      "abstract": "We restore valid coverage under covariate shift by reweighting held-out calibration nonconformity residuals with likelihood-ratio density weights before weighted quantile selection.",
+      "url": "https://calibration.example/pos-01.pdf",
+      "year": 2025
+    }
+  ]
+}

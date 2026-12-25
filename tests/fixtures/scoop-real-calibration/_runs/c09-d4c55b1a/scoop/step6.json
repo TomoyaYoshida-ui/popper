@@ -1,0 +1,16 @@
+{
+  "comparisons": [
+    {
+      "paper_id": "P-300da1f9ade4",
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "differ",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "axes_matching": 0,
+      "level": 5
+    }
+  ],
+  "closest_paper_id": "P-300da1f9ade4"
+}

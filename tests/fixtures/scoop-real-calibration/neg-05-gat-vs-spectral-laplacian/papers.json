@@ -1,0 +1,9 @@
+[
+  {
+    "doi": "10.calibration/neg-05",
+    "title": "Chebyshev spectral Laplacian pooling for molecular graph property prediction",
+    "abstract": "We predict molecular quantum properties by coarsening graphs with normalized Laplacian eigenvectors and Chebyshev polynomial filters.",
+    "url": "https://calibration.example/neg-05.pdf",
+    "year": 2023
+  }
+]

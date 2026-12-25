@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "offline_reinforcement_learning",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both operate on static offline RL logs; conservative Bellman value penalty vs advantage-filtered imitation cloning."
+}

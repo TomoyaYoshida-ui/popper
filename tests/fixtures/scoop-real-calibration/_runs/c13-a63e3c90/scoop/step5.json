@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-cf22d7ee9882",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c13-a63e3c90\\scoop\\papers\\P-cf22d7ee9882.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c13-a63e3c90\\scoop\\papers\\P-cf22d7ee9882.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/pos-04.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "match",
+        "core_mechanism": "match",
+        "key_insight": "match",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-cf22d7ee9882",
+      "closest_passage": "Replacing spectral Kron coarsening with random node pooling loses long-range ring topology signals on polycyclic scaffolds and increases quantum property prediction error on MoleculeNet benchmarks."
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "llm_factual_serving",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both optimize long-context factual LLM serving; dense HNSW retrieval vs speculative draft-target verification."
+}

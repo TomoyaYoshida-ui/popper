@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "problem_framing",
+    "core_mechanism": "core_mechanism",
+    "key_insight": "key_insight",
+    "application_domain": "application_domain"
+  },
+  "queries": [
+    "q1",
+    "q2",
+    "q3"
+  ]
+}

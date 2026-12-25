@@ -1,0 +1,9 @@
+[
+  {
+    "doi": "10.calibration/neg-01",
+    "title": "Deep Bayesian ensemble variance for clinical tabular uncertainty quantification",
+    "abstract": "We quantify predictive uncertainty on clinical tabular classification using Monte Carlo dropout and deep Bayesian ensemble posterior variance.",
+    "url": "https://calibration.example/neg-01.pdf",
+    "year": 2024
+  }
+]

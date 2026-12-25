@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-5bb0fd24e65a",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c01-27fc8acb\\scoop\\papers\\P-5bb0fd24e65a.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c01-27fc8acb\\scoop\\papers\\P-5bb0fd24e65a.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-02.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "differ",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-5bb0fd24e65a",
+      "closest_passage": "Instead of modifying model weights or inserting adapter branches during fine-tuning, our inference runtime compresses cached key tensors channel-wise and value tensors token-wise into asymmetric 4-bit integers with FP16 scale and zero-point metadata per 64-element group."
+    }
+  ]
+}

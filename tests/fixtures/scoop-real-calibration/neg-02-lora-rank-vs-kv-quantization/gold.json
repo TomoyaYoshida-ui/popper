@@ -1,0 +1,6 @@
+{
+  "material_overlap": false,
+  "domain": "llm_efficiency",
+  "overlap_type": "near_miss_domain_shared_mechanism_distinct",
+  "provenance_note": "Both target LLM memory efficiency; dynamic LoRA rank gating vs INT4 KV-cache quantization."
+}

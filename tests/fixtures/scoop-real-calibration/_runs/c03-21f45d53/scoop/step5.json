@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-310ae99fe8be",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c03-21f45d53\\scoop\\papers\\P-310ae99fe8be.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c03-21f45d53\\scoop\\papers\\P-310ae99fe8be.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-04.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "differ",
+        "key_insight": "differ",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "blind_text_eval:P-310ae99fe8be",
+      "closest_passage": "Modern log-structured merge-tree storage engines suffer severe p99 tail-latency spikes whenever background SSTable compaction saturates NVMe disk bandwidth alongside foreground point lookups."
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "papers": [
+    {
+      "paper_id": "P-5bb0fd24e65a",
+      "access": "fulltext",
+      "artifacts": {
+        "pdf": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c15-325bc0e1\\scoop\\papers\\P-5bb0fd24e65a.pdf",
+        "pdf_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "text": "C:\\Users\\wangj\\Desktop\\research\\research-agent-v2\\tests\\fixtures\\scoop-real-calibration\\_runs\\c15-325bc0e1\\scoop\\papers\\P-5bb0fd24e65a.txt",
+        "text_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "source_url": "https://calibration.example/neg-02.pdf"
+      },
+      "axis_matches": {
+        "problem_framing": "partial",
+        "core_mechanism": "partial",
+        "key_insight": "partial",
+        "application_domain": "partial"
+      },
+      "assumptions_scope": "fixture",
+      "closest_passage": "Serving autoregressive transformer model"
+    }
+  ]
+}

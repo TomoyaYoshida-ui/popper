@@ -1,0 +1,5 @@
+{
+  "title": "Distribution-free clinical risk intervals via adaptive split conformal calibration",
+  "core_mechanism": "Rank nonconformity residuals on a held-out calibration split using weighted empirical quantiles under covariate shift",
+  "falsification_prediction": "If calibration exchangeability is broken without density-ratio reweighting, marginal empirical coverage falls below 1 minus alpha"
+}

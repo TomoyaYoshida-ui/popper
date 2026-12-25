@@ -1,0 +1,13 @@
+{
+  "axes": {
+    "problem_framing": "Incompressible Navier-Stokes surrogate solving via adaptive PDE residual collocation PINNs",
+    "core_mechanism": "Minimize automatic-differentiation Navier-Stokes differential residual loss across adaptively resampled spacetime collocation points",
+    "key_insight": "Removing the continuity divergence residual term produces non-physical mass drift across boundary layers",
+    "application_domain": "Incompressible Navier-Stokes surrogate solving via adaptive PDE residual collocation PINNs"
+  },
+  "queries": [
+    "Incompressible Navier-Stokes surrogate solving via adaptive PDE residual collocation PINNs",
+    "Minimize automatic-differentiation Navier-Stokes differential residual loss across adaptively resampled spacetime colloc",
+    "Removing the continuity divergence residual term produces non-physical mass drift across boundary layers"
+  ]
+}
