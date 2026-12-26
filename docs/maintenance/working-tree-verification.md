@@ -281,6 +281,27 @@
 |---|---|
 | 9 文件 M9 + M8 + MCP + Proof Bundle v2 + M7.5 回归套件（`test_m9_repo_evolution` / `test_m9_async_container_workers` / `test_m9_real_repo_e2e` / `test_m8_literature_graph` / `test_m8_charter_formulation` / `test_m8_e2e_and_mcp` / `test_mcp_v2_and_attach_integrations` / `test_proof_bundle_v2_and_http` / `test_m75_discovery_unlock`） | **82 passed**（**0 failed**，203.69s）。 |
 
+---
+
+## 2026-12-27：M10 单科学权威下的 5 角色科研蜂群与 CLI/MCP v2 验收
+
+**实现范围**（分支 `autopilot`，基于 `f49ee4f`；`scientific_authority.py` / `scientific_execution.py` / `research.sqlite` schema 全程零改动）：
+
+- **M10-1 5 角色协议、哈希链辩论队列与确定性裁决闸**（`popper/swarm/`：`__init__.py`、`protocol.py`、`queue_store.py`、`adjudicator.py`、`tests/test_m10_swarm_protocol_and_gate.py`）：
+  - 冻结 `extra="forbid"` Pydantic 信封覆盖全部 5 个不可信角色（`scout`、`theorist`、`engineer`、`skeptic`、`statistician`），`AdjudicationDecision` 硬锁定 `authority_boundary="single_scientific_authority"` 与 `confirmation_unlocked=False`。
+  - SHA-256 哈希链 SQLite 侧车 `SwarmDebateStore`（支持 `?mode=ro` 只读与 `verify_chain()` 篡改检测）及 fail-closed `AdjudicationGate`（优先级 `blocked_by_skeptic > rejected_budget > needs_revision > approved_for_dev`）。
+- **M10-2 5 角色自治代理与多轮辩论协调器**（`popper/swarm/roles.py`、`coordinator.py`、`tests/test_m10_swarm_coordinator.py`）：
+  - 5 个可插拔离线确定性 + 可选 LLM 回调代理（`SkepticAgent` 确定性阻断不可被回调消音；`StatisticianAgent` 的 $\tau_{\text{eff}}(M)$、预算与阴性对照底线不可绕过）。
+  - `ResearchSwarmCoordinator` 编排有界多轮辩论与整改回路，串联 M8 文献图谱与 dev-only M9 隔离 Git worktree + 冻结 `DomainEvaluator`。
+- **M10-3 CLI、MCP v2 扩展面与 M8+M9+M10 端到端对抗测试**（`popper/cli.py`、`popper/mcp_server.py`、`tests/test_m10_swarm_e2e_and_mcp.py`、`tests/test_mcp_v2_and_attach_integrations.py`）：
+  - 新增 CLI `popper research swarm run|inspect`；新增 MCP v2 工具 `popper_swarm_status` 与 `popper_swarm_propose`（v2 工具总数 12 个），严格执行 `allowed_roots`、符号链接/重解析点拒绝与 holdout/受保护 SQLite 黑名单。
+  - 全链路 M8 → M10（第 1 轮 Skeptic 阻断 → 第 2 轮整改 → `approved_for_dev`）→ M9 端到端与哈希链篡改检测通过。
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| 11 文件 M10 + M9 + M8 + MCP 回归套件（`test_m10_swarm_protocol_and_gate` / `test_m10_swarm_coordinator` / `test_m10_swarm_e2e_and_mcp` / `test_m9_repo_evolution` / `test_m9_async_container_workers` / `test_m9_real_repo_e2e` / `test_m8_literature_graph` / `test_m8_charter_formulation` / `test_m8_e2e_and_mcp` / `test_mcp_v2_and_attach_integrations` / `test_mcp_and_attach`） | **70 passed**（**0 failed**，143.46s）。 |
+
+
 
 
 

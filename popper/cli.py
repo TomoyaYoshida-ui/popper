@@ -302,6 +302,27 @@ def main(argv=None):
         help="评估器类型（benchmark / conservation / external）")
     repo_eval.add_argument("--evaluator-id", default=None, help="可选评估器 ID")
     repo_eval.add_argument("--timeout", type=float, default=60.0, help="评估器超时时间（秒）")
+    swarm_cmd = research_commands.add_parser(
+        "swarm", help="M10 单科学权威下的 5 角色科研蜂群辩论与裁定门禁")
+    swarm_commands = swarm_cmd.add_subparsers(dest="swarm_command", required=True)
+    swarm_run = swarm_commands.add_parser(
+        "run", help="运行多轮 5 角色科研蜂群辩论（可选执行 M9 工作树补丁与冻结 dev 评估）")
+    swarm_run.add_argument("--literature-index", type=Path, required=True, help="M8 文献图谱 SQLite 索引路径")
+    swarm_run.add_argument("--debate-db", type=Path, required=True, help="M10 哈希链辩论队列 SQLite 路径")
+    swarm_run.add_argument("--topic", default=None, help="可选研究主题过滤词")
+    swarm_run.add_argument("--max-rounds", type=int, default=3, help="最大辩论轮次（默认 3）")
+    swarm_run.add_argument("--dev-budget", type=int, default=4, help="可用 dev 实验预算（默认 4）")
+    swarm_run.add_argument("--repo", type=Path, default=None, help="可选 M9 Git 仓库目录")
+    swarm_run.add_argument("--patch", type=Path, default=None, help="可选 RepoPatchSet JSON 文件")
+    swarm_run.add_argument("--evaluator", type=Path, default=None, help="可选 M9 冻结评估器脚本")
+    swarm_run.add_argument("--expected-sha256", default=None, help="冻结评估器预期 64 位 SHA-256")
+    swarm_run.add_argument(
+        "--evaluator-kind", choices=("benchmark", "conservation", "external"), default="benchmark",
+        help="可选评估器类型（默认 benchmark）")
+    swarm_run.add_argument("--protected", action="append", default=None, help="额外冻结保护路径（可重复）")
+    swarm_inspect = swarm_commands.add_parser(
+        "inspect", help="只读检查并校验蜂群辩论队列哈希链与裁定记录")
+    swarm_inspect.add_argument("--debate-db", type=Path, required=True, help="M10 辩论队列 SQLite 路径")
     execute_design = research_commands.add_parser(
         "execute-design", help="在沙箱中执行匹配已预注册候选的冻结设计")
     execute_design.add_argument("run_dir", type=Path)
@@ -1023,6 +1044,83 @@ def main(argv=None):
                         candidate_tree_sha256=tree_sha,
                     )
                     result = receipt.to_dict()
+            elif args.research_command == "swarm":
+                from .swarm import SwarmDebateStore
+                if args.swarm_command == "inspect":
+                    with SwarmDebateStore(args.debate_db, readonly=True) as debate_store:
+                        result = {
+                            "debate_db": str(Path(args.debate_db).resolve()),
+                            "chain_verification": debate_store.verify_chain(),
+                            "summary": debate_store.summary(),
+                            "decisions": debate_store.list_decisions(),
+                        }
+                else:
+                    from .literature import LiteratureGraphStore
+                    from .swarm.coordinator import ResearchSwarmCoordinator
+                    repo_engine = None
+                    patch_set = None
+                    evaluator = None
+                    if args.repo is not None:
+                        from .research.repo_evolution import (
+                            MultiFileRepoEvolutionEngine,
+                            RepoEvolutionPolicy,
+                        )
+                        policy = RepoEvolutionPolicy(
+                            protected_paths=tuple(args.protected or ()),
+                        )
+                        repo_engine = MultiFileRepoEvolutionEngine(args.repo, policy=policy)
+                    if args.patch is not None:
+                        from .research.repo_evolution import RepoPatchSet
+                        patch_set = RepoPatchSet.from_json_file(args.patch)
+                    if args.evaluator is not None:
+                        if not args.expected_sha256:
+                            raise ProtocolError("--evaluator 需要同时提供 --expected-sha256")
+                        from .research.domain_evaluators import (
+                            BenchmarkSuiteEvaluator,
+                            ConservationInvariantEvaluator,
+                            ExternalVerifierEvaluator,
+                        )
+                        eval_id = f"{args.evaluator_kind}:{args.evaluator.name}"
+                        if args.evaluator_kind == "benchmark":
+                            evaluator = BenchmarkSuiteEvaluator(
+                                evaluator_id=eval_id,
+                                evaluator_path=args.evaluator,
+                                expected_sha256=args.expected_sha256,
+                            )
+                        elif args.evaluator_kind == "conservation":
+                            evaluator = ConservationInvariantEvaluator(
+                                evaluator_id=eval_id,
+                                invariants=[],
+                                evaluator_path=args.evaluator,
+                                expected_sha256=args.expected_sha256,
+                            )
+                        else:
+                            evaluator = ExternalVerifierEvaluator(
+                                evaluator_id=eval_id,
+                                command=[
+                                    sys.executable,
+                                    str(args.evaluator.resolve()),
+                                    "--worktree",
+                                    "{worktree}",
+                                ],
+                                evaluator_path=args.evaluator,
+                                expected_sha256=args.expected_sha256,
+                            )
+                    with (
+                        LiteratureGraphStore(args.literature_index, readonly=True) as lit_store,
+                        SwarmDebateStore(args.debate_db, readonly=False) as debate_store,
+                    ):
+                        coord = ResearchSwarmCoordinator(
+                            debate_store,
+                            literature_store=lit_store,
+                            repo_engine=repo_engine,
+                            evaluator=evaluator,
+                            patch_set=patch_set,
+                            max_rounds=args.max_rounds,
+                            dev_budget=args.dev_budget,
+                        )
+                        run_res = coord.run(topic=args.topic)
+                        result = run_res.to_dict()
             elif args.research_command == "init":
                 if bool(args.base_url) != bool(args.model):
                     raise ProtocolError("--base-url 和 --model 必须同时提供")
@@ -1708,6 +1806,13 @@ def main(argv=None):
             return 1
         if (args.command == "research" and args.research_command == "repo"
                 and args.repo_command == "evaluate" and not result.get("passed")):
+            return 1
+        if (args.command == "research" and args.research_command == "swarm"
+                and args.swarm_command == "run" and result.get("outcome") != "approved_for_dev"):
+            return 1
+        if (args.command == "research" and args.research_command == "swarm"
+                and args.swarm_command == "inspect"
+                and not (result.get("chain_verification") or {}).get("ok")):
             return 1
         if args.command == "demo" and args.demo_command == "smoke" and not result.get("ok"):
             return 1

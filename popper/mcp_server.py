@@ -357,6 +357,34 @@ _V2_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "popper_swarm_status",
+        "description": "Read-only inspection and SHA-256 hash-chain verification of a SwarmDebateStore SQLite file inside allowed_roots.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "debate_db": {"type": "string"},
+            },
+            "required": ["debate_db"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "popper_swarm_propose",
+        "description": "Run a bounded multi-round 5-role research swarm proposal debate against a read-only literature_graph.sqlite inside allowed_roots (always confirmation_unlocked=False, never writes research.sqlite).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "literature_index": {"type": "string"},
+                "debate_db": {"type": "string"},
+                "topic": {"type": "string"},
+                "max_rounds": {"type": "integer", "minimum": 1, "maximum": 5},
+                "dev_budget": {"type": "integer", "minimum": 1, "maximum": 20},
+            },
+            "required": ["literature_index"],
+            "additionalProperties": False,
+        },
+    },
 ]
 _V2_REGISTERED_TOOL_NAMES = frozenset(tool["name"] for tool in _V2_TOOL_DEFINITIONS)
 
@@ -1105,6 +1133,25 @@ class MCPServer(_BasePopperMCPServer):
             raise ProtocolError(f"文献图谱索引必须是 .sqlite/.sqlite3/.db 文件: {resolved.name}")
         return resolved
 
+    def _resolve_swarm_debate_db(self, raw_db_path: Any, *, must_exist: bool = True) -> Path:
+        resolved = self._resolve_inside_roots(
+            raw_db_path,
+            must_exist=must_exist,
+            expect_dir=False,
+            allow_sqlite=True,
+        )
+        folded = resolved.name.casefold()
+        if (
+            folded.startswith("research.sqlite")
+            or folded.startswith("holdout.sqlite")
+            or folded.startswith("model-calls.sqlite")
+            or folded.startswith("knowledge.sqlite")
+        ):
+            raise ProtocolError(f"禁止将受保护的研究/保留集数据库作为蜂群辩论队列: {resolved.name}")
+        if not (folded.endswith(".sqlite") or folded.endswith(".sqlite3") or folded.endswith(".db")):
+            raise ProtocolError(f"蜂群辩论队列必须是 .sqlite/.sqlite3/.db 文件: {resolved.name}")
+        return resolved
+
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "popper_study_status":
             if set(args) - {"run_dir"}:
@@ -1363,6 +1410,68 @@ class MCPServer(_BasePopperMCPServer):
                     "validation": validation.to_dict(),
                     "preregistration_draft": draft,
                 }
+
+        if name == "popper_swarm_status":
+            if set(args) != {"debate_db"}:
+                raise ProtocolError("popper_swarm_status 参数不合法")
+            debate_path = self._resolve_swarm_debate_db(args["debate_db"], must_exist=True)
+            from .swarm import SwarmDebateStore
+
+            with SwarmDebateStore(debate_path, readonly=True) as debate_store:
+                return {
+                    "debate_db": str(debate_path),
+                    "chain_verification": debate_store.verify_chain(),
+                    "summary": debate_store.summary(),
+                    "decisions": debate_store.list_decisions(),
+                }
+
+        if name == "popper_swarm_propose":
+            allowed_keys = {"literature_index", "debate_db", "topic", "max_rounds", "dev_budget"}
+            if "literature_index" not in args or set(args) - allowed_keys:
+                raise ProtocolError("popper_swarm_propose 参数不合法")
+            lit_path = self._resolve_literature_index(args["literature_index"])
+            topic = args.get("topic")
+            if topic is not None and not isinstance(topic, str):
+                raise ProtocolError("topic 必须是字符串")
+            max_rounds = args.get("max_rounds", 2)
+            if type(max_rounds) is not int or not 1 <= max_rounds <= 5:
+                raise ProtocolError("max_rounds 必须是 1..5 的整数")
+            dev_budget = args.get("dev_budget", 4)
+            if type(dev_budget) is not int or not 1 <= dev_budget <= 20:
+                raise ProtocolError("dev_budget 必须是 1..20 的整数")
+
+            from .literature import LiteratureGraphStore
+            from .swarm import SwarmDebateStore
+            from .swarm.coordinator import ResearchSwarmCoordinator
+
+            if args.get("debate_db") is not None:
+                debate_path = self._resolve_swarm_debate_db(args["debate_db"], must_exist=False)
+                with (
+                    LiteratureGraphStore(lit_path, readonly=True) as lit_store,
+                    SwarmDebateStore(debate_path, readonly=False) as debate_store,
+                ):
+                    coord = ResearchSwarmCoordinator(
+                        debate_store,
+                        literature_store=lit_store,
+                        max_rounds=max_rounds,
+                        dev_budget=dev_budget,
+                    )
+                    return coord.run(topic=topic).to_dict()
+
+            import tempfile as _tempfile
+            with _tempfile.TemporaryDirectory(prefix="popper_mcp_swarm_") as tmp_dir:
+                ephemeral_db = Path(tmp_dir) / "debate.sqlite"
+                with (
+                    LiteratureGraphStore(lit_path, readonly=True) as lit_store,
+                    SwarmDebateStore(ephemeral_db, readonly=False) as debate_store,
+                ):
+                    coord = ResearchSwarmCoordinator(
+                        debate_store,
+                        literature_store=lit_store,
+                        max_rounds=max_rounds,
+                        dev_budget=dev_budget,
+                    )
+                    return coord.run(topic=topic).to_dict()
 
         raise ProtocolError(f"未注册的 MCP 工具: {name}")
 
