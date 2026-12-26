@@ -80,10 +80,38 @@ def _category(error: BaseException) -> str:
     return getattr(error, 'category', None) or 'invalid_response'
 
 
-def _http_failure(status):
+_QUOTA_ERROR_MARKERS = (
+    'arrearage',
+    'allocationquota',
+    'insufficient_quota',
+    'quota_exceeded',
+    'quota exceeded',
+    'account_deactivated',
+    'overdue',
+    'balance is insufficient',
+    'free tier',
+)
+_THROTTLE_ERROR_MARKERS = (
+    'throttling',
+    'rate_limit',
+    'rate limit',
+    'too many requests',
+    'overloaded',
+)
+
+
+def _http_failure(status: int, body_text: str | None = None) -> str:
+    lowered = (body_text or '').casefold()
+    if status == 402 or (
+        status in (400, 403, 429)
+        and any(marker in lowered for marker in _QUOTA_ERROR_MARKERS)
+    ):
+        return 'provider_quota_exhausted'
     if status in (401, 403):
         return 'authentication_or_permission'
-    if status in (408, 409, 429, 500, 502, 503, 504):
+    if status in (408, 409, 429, 500, 502, 503, 504) or (
+        status == 400 and any(marker in lowered for marker in _THROTTLE_ERROR_MARKERS)
+    ):
         return 'temporary_service'
     return 'incompatible_request'
 
@@ -189,6 +217,8 @@ class BudgetedAsyncTransport(httpx.AsyncBaseTransport):
     def _should_retry_transport(self, attempt: AttemptReceipt, category: str | None) -> tuple[bool, bool]:
         """Return (should_retry, pre_output_retry) while preserving usage accounting invariants."""
         if self.operation.remaining_unsent_retries <= 0 or attempt.output_started:
+            return False, False
+        if category == 'provider_quota_exhausted':
             return False, False
         if not attempt.sent and category in _PRE_SEND_RETRYABLE_CATEGORIES:
             return True, False
@@ -313,8 +343,6 @@ class BudgetedAsyncTransport(httpx.AsyncBaseTransport):
                                     retry_after_seconds = min(self.backoff_max, parsed_ra)
                             except ValueError:
                                 pass
-                    category = ('incompatible_request' if response.status_code < 400
-                                else _http_failure(response.status_code))
                     collected = bytearray()
                     try:
                         async for chunk in response.stream:
@@ -324,6 +352,9 @@ class BudgetedAsyncTransport(httpx.AsyncBaseTransport):
                     except Exception:
                         pass
                     attempt.raw_response.extend(collected[:4096])
+                    body_text = collected[:4096].decode('utf-8', errors='replace')
+                    category = ('incompatible_request' if response.status_code < 400
+                                else _http_failure(response.status_code, body_text))
                     try:
                         await response.aclose()
                     except Exception:
@@ -375,8 +406,9 @@ class BudgetedAsyncTransport(httpx.AsyncBaseTransport):
         budget_error = None
         try:
             if self.request_budget and attempt.request_id:
-                transient_http_rejected = (
-                    attempt.http_status in _TRANSIENT_HTTP_STATUSES
+                http_rejected_before_output = (
+                    attempt.http_status is not None
+                    and attempt.http_status >= 400
                     and not attempt.output_started
                     and attempt.raw_provider_usage_missing
                     and self.request_budget.unknown_usage_policy == 'reserve'
@@ -384,7 +416,7 @@ class BudgetedAsyncTransport(httpx.AsyncBaseTransport):
                 self.request_budget.settle(
                     attempt.request_id, attempt.usage if not attempt.raw_provider_usage_missing else None,
                     reason=attempt.failure_category or 'missing_provider_usage',
-                    sent=(False if transient_http_rejected else attempt.sent),
+                    sent=(False if http_rejected_before_output else attempt.sent),
                     complete=attempt.stream_completed,
                     transport_phase=attempt.transport_phase, output_started=attempt.output_started)
         except Exception as caught:

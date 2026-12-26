@@ -969,3 +969,142 @@ def test_v3_engineering_retries_bounded_and_editable_context_limits_raised(tmp_p
         assert ctrl_bound.store.verify()["ok"] is True
     finally:
         ctrl_bound.close()
+
+
+@pytest.mark.skipif(not extra_available("analysis"), reason="analysis extra required")
+def test_v3_second_gen_evolved_parent_code_context_and_prediction_validation_precheck(tmp_path):
+    """M7.5 live audit: 2nd-gen H-evo-* parent code/hashes are projected, and prediction_metric_mismatch fails in validation (repairable) not execution."""
+    from popper.research.diagnostics import load_diagnostics
+
+    project = tmp_path / "gen2_project"
+    run_dir = tmp_path / "gen2_research"
+    info = _build_v3_engineering_retry_project(project, budget=3)
+    initialize(project)
+    ResearchController.initialize(project, run_dir, budget_cap=10)
+    controller = ResearchController(run_dir)
+    try:
+        runtime = controller.planning_runtime(session_id="gen2-ctx", max_experiments=3)
+        h1 = info["hid_v1"]
+        step0 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "execute_candidate",
+                    "candidate_id": h1,
+                    "rationale": "Run initial candidate",
+                    "evidence_refs": [],
+                },
+                "assessment": None,
+            },
+            step=0,
+            sandboxed=True,
+        )
+        diag1 = load_diagnostics(run_dir)[0]["diag_id"]
+
+        # 1. prediction_metric_mismatch (e.g. writing 'macro F1 score' on an MAE study) must be caught
+        #    inside resolve_open_evolution / _validate_action (repairable), NOT crash execution!
+        bad_pred_action = {
+            "kind": "evolve_hypothesis",
+            "parent_hypothesis_id": h1,
+            "mechanism": "Add quadratic term",
+            "applicability": "dev",
+            "predictions": ["Improves macro F1 score on dev"],
+            "code_edits": [
+                {
+                    "path": "model.py",
+                    "edits": [
+                        {
+                            "old_text": "    return 1.0 * x",
+                            "new_text": "    return 1.0 * x + 2.0 * (x ** 2)",
+                        }
+                    ],
+                }
+            ],
+            "rationale": "Test prediction validation precheck",
+            "evidence_refs": [step0["observation_id"]],
+            "diagnostic_refs": [diag1],
+        }
+        ctx0 = runtime.context(sandboxed=True)
+        parsed_bad = runtime._parse_proposal_action(bad_pred_action, ctx0)
+        with pytest.raises(ProtocolError) as pred_exc:
+            runtime._validate_action(parsed_bad, ctx0)
+        assert getattr(pred_exc.value, "details", None) == [
+            {"path": "action.predictions", "rule": "prediction_metric_mismatch"}
+        ]
+        fb_pred = runtime._enrich_repair_feedback(
+            format_repair_feedback(pred_exc.value, action_kind="evolve_hypothesis", context=ctx0),
+            pred_exc.value,
+            ctx0,
+        )
+        assert any("feature_0/feature_1" in h for h in fb_pred.get("repair_hints", []))
+
+        err_dup = ProtocolError("duplicate path")
+        err_dup.details = [{"path": "action.code_edits", "rule": "duplicate_code_path"}]
+        fb_dup = runtime._enrich_repair_feedback(
+            format_repair_feedback(err_dup, action_kind="evolve_hypothesis", context=ctx0),
+            err_dup,
+            ctx0,
+        )
+        assert any("at most ONCE" in h for h in fb_dup.get("repair_hints", []))
+
+        # 2. First-gen evolution succeeds -> context() must project evolved_parent_code_files & evolved_parent_file_hashes
+        step1 = runtime.apply_proposal(
+            {
+                "action": {
+                    **bad_pred_action,
+                    "predictions": ["Quadratic term reduces MAE on dev"],
+                },
+                "assessment": None,
+            },
+            step=1,
+            sandboxed=True,
+        )
+        h_evo_1 = step1["child_hypothesis_id"]
+        assert h_evo_1.startswith("H-evo-")
+
+        ctx1 = runtime.context(sandboxed=True)
+        assert h_evo_1 in ctx1.get("evolved_parent_code_files", {})
+        evo_entries = ctx1["evolved_parent_code_files"][h_evo_1]
+        assert len(evo_entries) == 1
+        assert evo_entries[0]["path"] == "model.py"
+        assert "2.0 * (x ** 2)" in evo_entries[0]["content"]
+        evo_sha = evo_entries[0]["sha256"]
+        assert ctx1["action_surface"]["evolve_hypothesis"]["evolved_parent_file_hashes"][h_evo_1]["model.py"] == evo_sha
+        assert evo_sha != ctx1["editable_code_files"][0]["sha256"]
+
+        # 3. Second-gen search_replace evolution from h_evo_1 using evolved_parent_code_files[h_evo_1] succeeds!
+        diags_after = load_diagnostics(run_dir)
+        diag_evo1 = next(d["diag_id"] for d in diags_after if d["hypothesis_id"] == h_evo_1)
+        step2 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "evolve_hypothesis",
+                    "parent_hypothesis_id": h_evo_1,
+                    "mechanism": "Refine quadratic coefficient from 2.0 to 4.0",
+                    "applicability": "dev",
+                    "predictions": ["Coefficient 4.0 further reduces MAE on dev"],
+                    "code_edits": [
+                        {
+                            "path": "model.py",
+                            "original_sha256": evo_sha,
+                            "edits": [
+                                {
+                                    "old_text": "    return 1.0 * x + 2.0 * (x ** 2)",
+                                    "new_text": "    return 1.0 * x + 4.0 * (x ** 2)",
+                                }
+                            ],
+                        }
+                    ],
+                    "rationale": "Evolve from H-evo-1 using its projected current code and sha256",
+                    "evidence_refs": [step1["observation_id"]],
+                    "diagnostic_refs": [diag_evo1],
+                },
+                "assessment": None,
+            },
+            step=2,
+            sandboxed=True,
+        )
+        assert step2["observation_id"] is not None
+        assert step2["child_hypothesis_id"].startswith("H-evo-")
+        assert controller.store.verify()["ok"] is True
+    finally:
+        controller.close()

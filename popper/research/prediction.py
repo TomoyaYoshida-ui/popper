@@ -52,7 +52,10 @@ def validate_prediction_text(text, evaluator_id):
     metric = evaluator_pack(evaluator_id).primary_metric().name
     if metric != "accuracy" and re.search(r"准确率|accuracy|\bacc\b", text, re.I):
         raise ProtocolError("预测文本的准确率与冻结指标不一致")
-    if metric not in {"f1", "macro_f1"} and re.search(r"\bf1\b|宏平均", text, re.I):
+    if metric not in {"f1", "macro_f1"} and (
+        re.search(r"\bF1\b|宏平均", text)
+        or re.search(r"\b(?:macro|micro|weighted)[\s_-]*f1\b|\bf1[\s_-]*score\b", text, re.I)
+    ):
         raise ProtocolError("预测文本的 F1 与冻结指标不一致")
 
 

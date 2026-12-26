@@ -76,7 +76,8 @@ class _ScriptedSSEHandler(BaseHTTPRequestHandler):
         idx = len(self.server.bodies) - 1
         script = self.server.scripts[min(idx, len(self.server.scripts) - 1)]
         if script.get("status"):
-            raw = json.dumps({"error": {"message": "transient upstream error"}}).encode("utf-8")
+            err_body = script.get("error_body") or {"error": {"message": "transient upstream error"}}
+            raw = json.dumps(err_body).encode("utf-8")
             self.send_response(int(script["status"]))
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
@@ -411,6 +412,93 @@ def test_cancel_during_transport_backoff_stops_immediately(sse_server, tmp_path)
         assert time.monotonic() - started < 1.5
         assert transport.calls == 1
         assert budget.snapshot()["scope"]["unresolved_reserved_tokens"] == 0
+    finally:
+        budget.close()
+
+
+@pytest.mark.parametrize(
+    "status_code,error_body,expected_category",
+    [
+        (400, {"error": {"code": "Arrearage", "message": "Access denied, please make sure your account is in good standing."}}, "provider_quota_exhausted"),
+        (400, {"error": {"code": "AllocationQuota.FreeTierOnly", "message": "Free tier quota exhausted."}}, "provider_quota_exhausted"),
+        (402, {"error": {"message": "Payment required"}}, "provider_quota_exhausted"),
+        (429, {"error": {"code": "insufficient_quota", "message": "You exceeded your current quota."}}, "provider_quota_exhausted"),
+        (400, {"error": {"code": "invalid_parameter", "message": "Unknown parameter foo"}}, "incompatible_request"),
+    ],
+)
+def test_http_4xx_quota_and_incompatible_rejections_preserve_zero_unknown_tokens(
+    sse_server, tmp_path, status_code, error_body, expected_category
+):
+    pytest.importorskip("pydantic_ai", reason="agent extra required")
+    sse_server.scripts = [{"status": status_code, "error_body": error_body}]
+    budget = ModelRequestBudget(
+        tmp_path / "model-calls.sqlite",
+        global_tokens=500_000,
+        global_calls=20,
+        scope=f"m75-err-{status_code}-{expected_category}",
+        scope_tokens=500_000,
+        scope_calls=10,
+        unknown_usage_policy="reserve",
+    )
+    try:
+        client = PydanticPlannerClient(
+            sse_server.url,
+            "local-test",
+            api_key="synthetic-key",
+            request_budget=budget,
+            diagnostics_dir=tmp_path / "diag",
+            max_transport_retries=4,
+            backoff_base=0.01,
+            backoff_max=0.05,
+            backoff_jitter=0.0,
+        )
+        with pytest.raises(RequestFailure) as exc:
+            client.decide(_simple_context(), validate_action=_validate_simple)
+        assert exc.value.category == expected_category
+        # Non-retryable 4xx/quota errors must fail fast without burning retries
+        assert len(sse_server.bodies) == 1
+        snap = budget.snapshot()
+        assert snap["scope"]["unresolved_reserved_tokens"] == 0
+        assert snap["global"]["unresolved_reserved_tokens"] == 0
+        assert snap["attempts"][0]["usage_reason"] == expected_category
+    finally:
+        budget.close()
+
+
+def test_http_400_throttling_retries_and_recovers_with_zero_unknown_tokens(sse_server, tmp_path):
+    pytest.importorskip("pydantic_ai", reason="agent extra required")
+    sse_server.scripts = [
+        {"status": 400, "error_body": {"error": {"code": "Throttling.RateQuota", "message": "Requests rate limit exceeded"}}},
+        _sse_script("execute_candidate", _execute_payload(), total_tokens=19),
+    ]
+    budget = ModelRequestBudget(
+        tmp_path / "model-calls.sqlite",
+        global_tokens=500_000,
+        global_calls=20,
+        scope="m75-http400-throttle",
+        scope_tokens=500_000,
+        scope_calls=10,
+        unknown_usage_policy="reserve",
+    )
+    try:
+        client = PydanticPlannerClient(
+            sse_server.url,
+            "local-test",
+            api_key="synthetic-key",
+            request_budget=budget,
+            diagnostics_dir=tmp_path / "diag",
+            max_transport_retries=4,
+            backoff_base=0.01,
+            backoff_max=0.05,
+            backoff_jitter=0.0,
+        )
+        result = client.decide(_simple_context(), validate_action=_validate_simple)
+        assert result == _execute_payload()
+        assert len(sse_server.bodies) == 2
+        snap = budget.snapshot()
+        assert snap["scope"]["unresolved_reserved_tokens"] == 0
+        assert snap["scope"]["known_tokens"] == 19
+        assert [a["status"] for a in snap["attempts"]] == ["not_sent", "settled"]
     finally:
         budget.close()
 

@@ -129,7 +129,10 @@ class EvolveHypothesis(RuntimeProposal):
         description="Nonempty proposed predictions for the evolved hypothesis."
     )
     code_edits: Annotated[list[CodeEditProposal], Field(min_length=1)] = Field(
-        description="Nonempty Python code edits with changed_statement_lines > 0."
+        description=(
+            "Nonempty Python code edits with changed_statement_lines > 0 "
+            "(at most one entry per file path; combine multiple hunks for the same file into one edits list)."
+        )
     )
     config_overrides: dict[str, Any] | None = Field(
         default=None,
@@ -393,6 +396,21 @@ def action_tool_schemas(*, protocol: str = "research-runtime/v1") -> dict[str, d
     }
 
 
+def _normalize_json_list_fields(action: dict[str, Any]) -> None:
+    """Decode double-encoded JSON list strings (e.g. '[\"OBS-1\"]') for ref list fields."""
+    for field in ("evidence_refs", "diagnostic_refs"):
+        val = action.get(field)
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                try:
+                    decoded = json.loads(stripped)
+                except ValueError:
+                    continue
+                if isinstance(decoded, list) and all(isinstance(item, str) for item in decoded):
+                    action[field] = decoded
+
+
 def normalize_tool_payload(
     tool_name: str,
     raw_args: Any,
@@ -415,6 +433,8 @@ def normalize_tool_payload(
         action = dict(raw_action)
         if "kind" in action and action["kind"] != tool_name:
             raise _protocol_error([{"path": "action.kind", "rule": "tool_name_mismatch"}])
+        action.setdefault("kind", tool_name)
+        _normalize_json_list_fields(action)
         return {"action": action, "assessment": data.get("assessment")}
     assessment = data.get("assessment")
     flat_action = {k: v for k, v in data.items() if k != "assessment"}
@@ -423,6 +443,7 @@ def normalize_tool_payload(
     if "kind" in flat_action and flat_action["kind"] != tool_name:
         raise _protocol_error([{"path": "action.kind", "rule": "tool_name_mismatch"}])
     flat_action["kind"] = tool_name
+    _normalize_json_list_fields(flat_action)
     return {"action": flat_action, "assessment": assessment}
 
 
@@ -463,6 +484,66 @@ def _sanitize_validation_errors(error: ProtocolError) -> list[dict[str, str]]:
     ):
         details.append({"path": "action.kind", "rule": "required"})
     return details
+
+
+_REPAIR_HINTS_BY_RULE = {
+    "duplicate_code_path": (
+        "Include at most one entry per file path in code_edits; combine multiple hunks "
+        "for the same file into that single entry's edits list."
+    ),
+    "original_sha256_mismatch": (
+        "Use the exact sha256 of the chosen parent's file (from editable_code_files or "
+        "evolved_parent_file_hashes[parent_hypothesis_id]), or omit original_sha256."
+    ),
+    "search_replace_not_found": (
+        "old_text was not found verbatim in the parent file. Copy exact lines and indentation "
+        "from the parent file's current source."
+    ),
+    "search_replace_ambiguous": (
+        "old_text matched multiple locations in the parent file. Include more surrounding lines "
+        "so old_text matches uniquely."
+    ),
+    "disallowed_config_key": (
+        "Use only registered config keys (allowed_config_keys) in config_overrides."
+    ),
+    "forbidden_config_key": (
+        "Do not include private or underscore-prefixed keys (such as _revision_id) in config_overrides."
+    ),
+    "list_type": (
+        "Pass list fields (evidence_refs, diagnostic_refs, predictions, code_edits, edits) "
+        "as JSON arrays (e.g. [\"OBS-...\"]), not JSON-encoded strings or scalars."
+    ),
+    "unknown_evidence": (
+        "Cite only verified OBS-* identifiers present in available_evidence_refs."
+    ),
+    "prediction_metric_mismatch": (
+        "Express predictions in terms of the frozen evaluator metric (avoid unrelated metric "
+        "names like Accuracy or F1-score)."
+    ),
+    "diagnostic_ref_required": (
+        "Evolution from a diagnosed or failed/refuted parent must cite at least one DIAG-* ID "
+        "from available_diagnostic_refs."
+    ),
+    "json_invalid": (
+        "Emit valid JSON. Prefer targeted search_replace edits=[{old_text, new_text}] over "
+        "whole-file replacement strings."
+    ),
+    "union_tag_not_found": (
+        "Include action.kind matching the called tool name."
+    ),
+}
+
+
+def _repair_hints_for_errors(validation_errors: list[dict[str, str]]) -> list[str]:
+    hints: list[str] = []
+    seen: set[str] = set()
+    for item in validation_errors:
+        rule = item.get("rule")
+        hint = _REPAIR_HINTS_BY_RULE.get(rule or "")
+        if hint and hint not in seen:
+            seen.add(hint)
+            hints.append(hint)
+    return hints
 
 
 def format_repair_feedback(
@@ -559,8 +640,9 @@ def format_repair_feedback(
             })
             stop_allowed = True
 
+    validation_errors = _sanitize_validation_errors(error)
     feedback = {
-        "validation_errors": _sanitize_validation_errors(error),
+        "validation_errors": validation_errors,
         "action_kind": safe_kind,
         "allowed_fields": allowed_fields,
         "forbidden_fields": forbidden_fields,
@@ -569,6 +651,9 @@ def format_repair_feedback(
         "available_evidence_refs": available_refs,
         "stop_allowed": stop_allowed,
     }
+    repair_hints = _repair_hints_for_errors(validation_errors)
+    if repair_hints:
+        feedback["repair_hints"] = repair_hints
     if safe_kind == "evolve_hypothesis" or is_v3:
         feedback["eligible_evolve_parent_hypothesis_ids"] = eligible_evolve_parents
         feedback["available_diagnostic_refs"] = available_diag_refs

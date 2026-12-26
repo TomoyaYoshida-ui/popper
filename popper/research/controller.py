@@ -2157,6 +2157,16 @@ class ResearchController:
                     }
 
         parent_config = self.manifest["configs"][parent_hid]
+        if self.manifest.get("prediction_contract"):
+            from .prediction import validate_prediction_text
+            for text in proposal.predictions:
+                try:
+                    validate_prediction_text(text, self.manifest["scorer_id"])
+                except ProtocolError as pred_err:
+                    pred_err.details = [
+                        {"path": "action.predictions", "rule": "prediction_metric_mismatch"}
+                    ]
+                    raise pred_err from None
         validated = adapter.validate_evolution_proposal(
             proposal, parent_files=parent_files, parent_config=parent_config
         )

@@ -1519,4 +1519,110 @@ def test_project_adapter_validate_evolution_proposal_search_replace(tmp_path):
         controller.close()
 
 
+def test_normalize_tool_payload_fills_wrapped_kind_and_unwraps_json_list_refs():
+    from popper.research.runtime_protocol import (
+        format_repair_feedback,
+        normalize_tool_payload,
+        parse_action,
+    )
+
+    # 1. Wrapped {"action": {...}} omitting "kind" fills action.kind from tool_name
+    wrapped_no_kind = {
+        "action": {
+            "candidate_id": "H-1",
+            "rationale": "Run candidate",
+            "evidence_refs": '["OBS-1", "OBS-2"]',
+        },
+        "assessment": None,
+    }
+    normalized = normalize_tool_payload("execute_candidate", wrapped_no_kind)
+    assert normalized["action"]["kind"] == "execute_candidate"
+    assert normalized["action"]["evidence_refs"] == ["OBS-1", "OBS-2"]
+    parsed = parse_action(normalized["action"], allow_evolve=True)
+    assert parsed.kind == "execute_candidate"
+    assert parsed.evidence_refs == ["OBS-1", "OBS-2"]
+
+    # 2. Wrapped evolve_hypothesis unwraps both evidence_refs and diagnostic_refs
+    wrapped_evo = {
+        "action": {
+            "parent_hypothesis_id": "H-1",
+            "mechanism": "Add interaction",
+            "applicability": "dev:slice:s9",
+            "predictions": ["MAE decreases"],
+            "code_edits": [{"path": "model.py", "edits": [{"old_text": "x", "new_text": "y"}]}],
+            "rationale": "Targeted fix",
+            "evidence_refs": '["OBS-1"]',
+            "diagnostic_refs": '["DIAG-1"]',
+        }
+    }
+    norm_evo = normalize_tool_payload(
+        "evolve_hypothesis",
+        wrapped_evo,
+        allowed_tools={"execute_candidate", "evolve_hypothesis", "stop_planning"},
+    )
+    assert norm_evo["action"]["kind"] == "evolve_hypothesis"
+    assert norm_evo["action"]["evidence_refs"] == ["OBS-1"]
+    assert norm_evo["action"]["diagnostic_refs"] == ["DIAG-1"]
+
+    # 3. Invalid non-JSON string for evidence_refs is NOT silently coerced and still fails list_type
+    bad_wrapped = {
+        "action": {
+            "candidate_id": "H-1",
+            "rationale": "Run candidate",
+            "evidence_refs": "OBS-1",
+        }
+    }
+    norm_bad = normalize_tool_payload("execute_candidate", bad_wrapped)
+    assert norm_bad["action"]["evidence_refs"] == "OBS-1"
+    with pytest.raises(ProtocolError) as list_err:
+        parse_action(norm_bad["action"], allow_evolve=True)
+    fb = format_repair_feedback(list_err.value, action_kind="execute_candidate")
+    assert any("JSON arrays" in hint for hint in fb.get("repair_hints", []))
+
+    # 4. format_repair_feedback includes concise repair_hints for live PydanticPlannerClient errors
+    for rule, expected_substr in (
+        ("duplicate_code_path", "one entry per file path"),
+        ("original_sha256_mismatch", "sha256"),
+        ("search_replace_not_found", "verbatim"),
+        ("disallowed_config_key", "allowed_config_keys"),
+        ("unknown_evidence", "available_evidence_refs"),
+        ("prediction_metric_mismatch", "frozen evaluator metric"),
+    ):
+        err = ProtocolError("contract rejected")
+        err.details = [{"path": "action.code_edits", "rule": rule}]
+        fb_rule = format_repair_feedback(err, action_kind="evolve_hypothesis")
+        assert fb_rule.get("repair_hints"), f"Missing repair_hints for {rule}"
+        assert any(expected_substr in h for h in fb_rule["repair_hints"]), f"{rule}: {fb_rule['repair_hints']}"
+
+
+def test_validate_prediction_text_allows_f1_feature_names_and_rejects_f1_metric():
+    from popper.research.prediction import validate_prediction_text
+
+    # Lowercase feature names like f0/f1, f0 * f1, f1_feature must NOT be rejected on mae-v1
+    for ok_text in (
+        "MAE drops substantially due to f0/f1 signal.",
+        "Adding f0 * f1 interaction reduces error on transport slice.",
+        "Dropping noisy f1_feature improves MAE.",
+        "Using f0, f1, and f2 features reduces MAE.",
+    ):
+        validate_prediction_text(ok_text, "mae-v1")
+
+    # Actual F1-score metric mentions must STILL be rejected on mae-v1
+    for bad_text in (
+        "F1 improves by at least 0.05.",
+        "F1-score increases on dev slice.",
+        "macro-F1 improves significantly.",
+        "micro_f1 rises above 0.8.",
+        "f1_score improves by 10%.",
+        "f1 score increases.",
+        "宏平均提升 0.1。",
+    ):
+        with pytest.raises(ProtocolError, match="F1"):
+            validate_prediction_text(bad_text, "mae-v1")
+
+    # On macro-f1 / binary-f1 evaluators, F1 mentions remain allowed
+    validate_prediction_text("macro-F1 improves by 0.05.", "multiclass-macro-f1-v1")
+    validate_prediction_text("F1-score improves by 0.05.", "binary-f1-v1")
+
+
 

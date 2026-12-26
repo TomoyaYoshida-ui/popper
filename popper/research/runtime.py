@@ -506,6 +506,12 @@ class ResearchRuntime:
                 for rel in synth_policy['allowed_code_files']
                 if rel in input_hashes
             }
+            evolved_parent_code_files, evolved_parent_file_hashes = (
+                self._evolved_parent_code_context(
+                    eligible_parent_ids,
+                    synth_policy.get('allowed_code_files') or [],
+                )
+            )
             action_surface = {
                 'execute_candidate': {
                     'allowed': remaining > 0 and bool(eligible_ids),
@@ -532,17 +538,19 @@ class ResearchRuntime:
                     'available_diagnostic_refs': available_diag_refs,
                     'allowed_code_files': synth_policy['allowed_code_files'],
                     'file_hashes': code_file_hashes,
+                    **({'evolved_parent_file_hashes': evolved_parent_file_hashes}
+                       if evolved_parent_file_hashes else {}),
                     'code_edit_format': {
                         'preferred': 'search_replace',
                         'search_replace_fields': {
-                            'path': 'Relative file path from allowed_code_files',
+                            'path': 'Relative file path from allowed_code_files (each path may appear AT MOST ONCE in code_edits; combine multiple hunks for the same file into one edits list)',
                             'edits': [
                                 {
-                                    'old_text': 'Exact unique snippet from editable_code_files to replace',
+                                    'old_text': 'Exact unique snippet from the parent file to replace',
                                     'new_text': 'Replacement snippet',
                                 }
                             ],
-                            'original_sha256': 'Optional sha256 from file_hashes or editable_code_files',
+                            'original_sha256': 'Optional sha256 matching the selected parent (use evolved_parent_code_files[parent_hypothesis_id] when evolving from H-evo-*, or omit)',
                         },
                         'legacy_whole_file_field': (
                             'replacement (optional whole-file fallback; never combine edits and replacement)'
@@ -681,6 +689,8 @@ class ResearchRuntime:
                 synth_policy.get('allowed_code_files') or [],
                 code_file_hashes,
             )
+            if evolved_parent_code_files:
+                result['evolved_parent_code_files'] = evolved_parent_code_files
         if self.profile == 'evidence_driven':
             result['structured_judgments'] = structured
         return result
@@ -718,6 +728,64 @@ class ResearchRuntime:
                 'truncated': truncated,
             })
         return entries
+
+    def _evolved_parent_code_context(self, eligible_parent_ids, allowed_files):
+        """Project bounded current source/hashes for evolved (H-evo-*) parent hypotheses."""
+        latest_rev_fn = getattr(self.controller, '_latest_open_revision_for_hypothesis', None)
+        revisions = getattr(self.controller, 'revisions', None)
+        if not callable(latest_rev_fn) or revisions is None:
+            return {}, {}
+        max_file_bytes = 65536
+        max_total_bytes = 131072
+        code_by_parent = {}
+        hashes_by_parent = {}
+        for hid in eligible_parent_ids:
+            try:
+                rev_id = latest_rev_fn(hid)
+            except Exception:
+                continue
+            if not rev_id:
+                continue
+            try:
+                code_root = (revisions.path(rev_id) / 'code').resolve()
+            except Exception:
+                continue
+            if not code_root.is_dir():
+                continue
+            entries = []
+            parent_hashes = {}
+            total_bytes = 0
+            for rel in allowed_files:
+                if not isinstance(rel, str) or not rel or rel.startswith('/') or '..' in Path(rel).parts:
+                    continue
+                target = code_root / rel
+                try:
+                    if target.is_symlink() or not target.is_file():
+                        continue
+                    resolved = target.resolve()
+                    if not resolved.is_relative_to(code_root):
+                        continue
+                    raw_bytes = resolved.read_bytes()
+                except OSError:
+                    continue
+                file_sha = hashlib.sha256(raw_bytes).hexdigest()
+                parent_hashes[rel] = file_sha
+                budget = min(max_file_bytes, max_total_bytes - total_bytes)
+                if budget <= 0:
+                    continue
+                truncated = len(raw_bytes) > budget
+                text = raw_bytes[:budget].decode('utf-8', errors='replace')
+                total_bytes += min(len(raw_bytes), budget)
+                entries.append({
+                    'path': rel,
+                    'sha256': file_sha,
+                    'content': text,
+                    'truncated': truncated,
+                })
+            if entries:
+                code_by_parent[hid] = entries
+                hashes_by_parent[hid] = parent_hashes
+        return code_by_parent, hashes_by_parent
 
     def _reject(self, message, path, rule):
         error = ProtocolError(message)
@@ -1181,7 +1249,11 @@ class ResearchRuntime:
             + "\nOpen evolution (research-runtime/v3) guidance: "
             "Prefer compact search_replace patches in code_edits using "
             "{\"path\": \"...\", \"edits\": [{\"old_text\": \"...\", \"new_text\": \"...\"}]} "
-            "(each old_text must match verbatim exactly once in the target file; never combine edits and replacement). "
+            "(each old_text must match verbatim exactly once in the selected parent file; never combine edits and replacement; "
+            "each file path may appear at most ONCE in code_edits — put multiple hunks for the same file in one edits array). "
+            "When evolving from an H-evo-* parent, read its current code and sha256 from context.evolved_parent_code_files[parent_hypothesis_id] "
+            "(or omit original_sha256), NOT from baseline editable_code_files. "
+            "All list fields (evidence_refs, predictions, diagnostic_refs, code_edits, edits) must be native JSON arrays [...], never JSON strings. "
             "Every edited statement must execute during dev evaluation: if you add a new mode or branch, "
             "pass matching config_overrides or edit the active branch directly to avoid UnexecutedRevision. "
             "Pure engineering failures before valid metric observation use bounded engineering_retries "
@@ -1204,8 +1276,19 @@ class ResearchRuntime:
             )
         if 'original_sha256_mismatch' in rules:
             hints.append(
-                'original_sha256 did not match the current parent file; copy the exact sha256 from '
-                'context.editable_code_files or context.action_surface.evolve_hypothesis.file_hashes (or omit original_sha256).'
+                'original_sha256 did not match the selected parent file; copy the exact sha256 from '
+                'context.evolved_parent_code_files[parent_hypothesis_id] (for H-evo-* parents) or '
+                'context.editable_code_files (for baseline parents), or omit original_sha256.'
+            )
+        if 'duplicate_code_path' in rules:
+            hints.append(
+                'Each file path may appear at most ONCE in code_edits; combine multiple search_replace hunks '
+                'for the same file into a single entry with edits=[hunk1, hunk2, ...].'
+            )
+        if 'prediction_metric_mismatch' in rules:
+            hints.append(
+                'predictions text referenced a metric name inconsistent with the frozen study metric '
+                '(avoid writing "F1"/"f1" when the metric is MAE/MSE; refer to features as feature_0/feature_1).'
             )
         if 'disallowed_config_key' in rules or 'forbidden_config_key' in rules:
             allowed_keys = (
@@ -1233,8 +1316,9 @@ class ResearchRuntime:
             )
         if rules & {'search_replace_not_found', 'search_replace_ambiguous', 'ambiguous_edit_mode'}:
             hints.append(
-                'For search_replace edits, each old_text must match verbatim exactly once in the target file '
-                '(include enough surrounding context to be unique), and never specify both edits and replacement.'
+                'For search_replace edits, each old_text must match verbatim exactly once in the selected parent file '
+                '(check evolved_parent_code_files[parent_hypothesis_id] when evolving from H-evo-*), '
+                'and never specify both edits and replacement.'
             )
         if 'diagnostic_ref_required' in rules or 'unknown_diagnostic' in rules:
             hints.append(

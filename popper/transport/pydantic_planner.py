@@ -30,10 +30,11 @@ from .pydantic_http import (
 _TOOLS = ('execute_candidate', 'stop_planning', 'revise_hypothesis')
 _TRANSPORT_CATEGORIES = frozenset({
     'connect_timeout', 'read_timeout', 'total_timeout', 'cancelled',
-    'authentication_or_permission', 'temporary_service', 'output_truncated',
-    'stream_interrupted', 'connection_failure', 'incompatible_request',
-    'response_size_limit', 'request_budget_exhausted', 'usage_unresolved',
-    'attempt_budget_exhausted', 'usage_accounting_failure', 'request_recovery_blocked',
+    'authentication_or_permission', 'provider_quota_exhausted', 'temporary_service',
+    'output_truncated', 'stream_interrupted', 'connection_failure',
+    'incompatible_request', 'response_size_limit', 'request_budget_exhausted',
+    'usage_unresolved', 'attempt_budget_exhausted', 'usage_accounting_failure',
+    'request_recovery_blocked',
 })
 class ProposalEnvelope(BaseModel):
     """Loose tool payload. Action rules are applied after the provider text is stored."""
