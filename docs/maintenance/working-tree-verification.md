@@ -261,6 +261,27 @@
 |---|---|
 | 8 文件 M8 + MCP + Proof Bundle v2 + M7.5 回归套件（`test_m8_literature_graph` / `test_m8_charter_formulation` / `test_m8_e2e_and_mcp` / `test_mcp_v2_and_attach_integrations` / `test_mcp_and_attach` / `test_runtime_protocol` / `test_proof_bundle_v2_and_http` / `test_m75_discovery_unlock`） | **91 passed**（**0 failed**，204.22s）。 |
 
+---
+
+## 2026-12-27：M9 多文件 Git 仓库演化、流式异步/容器工作器与领域无关科学评测器验收
+
+**实现范围**（分支 `autopilot`，基于 `e83b9c6`；`scientific_authority.py` / `scientific_execution.py` / `research.sqlite` schema 全程零改动）：
+
+- **M9-1 多文件 Git Worktree 原子演化引擎**（`popper/research/repo_evolution.py`、`tests/test_m9_repo_evolution.py`）：
+  - 支持跨嵌套多语言仓库的原子多文件补丁（`search_replace`、`replace_file`、`create_file`、`delete_file`），生成确定性 `tree_sha256` 与统一 `diff`。
+  - `RepoEvolutionPolicy` 硬拦截 `.git`/`.popper-*`/`holdout*`/`oracle*`/`test.json`/受保护 SQLite/调用方 `protected_paths`/符号链接/路径穿越，并在 pre-flight 语法/烟测失败时自动回滚清理 worktree。
+- **M9-2 流式制品存储、异步任务与容器/HPC 计算工作器**（`popper/research/workers/async_runner.py`、`container_worker.py`、`workers/__init__.py`、`tests/test_m9_async_container_workers.py`）：
+  - 分块内容寻址 `StreamingArtifactStore` 与非阻塞 `AsyncJobRunner`（`queued/running/checkpointed/succeeded/failed/cancelled/timed_out` + 确定性 `receipt.json`）。
+  - 严格 OCI `ContainerSpec`/`ContainerWorker`（`--network=none`、`--read-only`、`--cap-drop=ALL`、`:ro` 代码挂载，holdout/密钥挂载直接抛 `SecurityError`，如实探测 `oci_container_strict` 与 `local_subprocess_fallback`）及 `SlurmJobCompiler`。
+- **M9-3 领域无关独立科学评测器与 CLI 扩展**（`popper/research/domain_evaluators.py`、`popper/cli.py`、`tests/test_m9_real_repo_e2e.py`）：
+  - 新增 `BenchmarkSuiteEvaluator`、`ConservationInvariantEvaluator`、`ExternalVerifierEvaluator`，执行前后双重校验 `evaluator_sha256`，对 NaN/Inf 及守恒/单调不变量违背 fail-closed。
+  - 新增 CLI `popper research repo apply-patch|evaluate`；真实多模块谐振子 Git 仓库端到端验证（基线 Euler 违背能量守恒 vs 演化 Velocity Verlet 通过守恒且 MAE 降幅 >10x）。
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| 9 文件 M9 + M8 + MCP + Proof Bundle v2 + M7.5 回归套件（`test_m9_repo_evolution` / `test_m9_async_container_workers` / `test_m9_real_repo_e2e` / `test_m8_literature_graph` / `test_m8_charter_formulation` / `test_m8_e2e_and_mcp` / `test_mcp_v2_and_attach_integrations` / `test_proof_bundle_v2_and_http` / `test_m75_discovery_unlock`） | **82 passed**（**0 failed**，203.69s）。 |
+
+
 
 
 

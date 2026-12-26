@@ -283,6 +283,25 @@ def main(argv=None):
         "verify", help="针对文献图谱离线核验研究宪章的 span 锚定与认识论门禁")
     charter_verify.add_argument("--charter", type=Path, required=True, help="ResearchCharter JSON 路径")
     charter_verify.add_argument("--index", type=Path, required=True, help="文献图谱 SQLite 索引路径")
+    repo_cmd = research_commands.add_parser(
+        "repo", help="M9 多文件 Git 仓库演化补丁与领域无关冻结评估器")
+    repo_commands = repo_cmd.add_subparsers(dest="repo_command", required=True)
+    repo_apply = repo_commands.add_parser(
+        "apply-patch", help="在隔离工作树中原子应用多文件补丁并执行预检")
+    repo_apply.add_argument("--repo", type=Path, required=True, help="源 Git 仓库或项目目录")
+    repo_apply.add_argument("--patch", type=Path, required=True, help="RepoPatchSet JSON 文件路径")
+    repo_apply.add_argument("--out", type=Path, default=None, help="可选目标工作树目录")
+    repo_apply.add_argument("--protected", action="append", default=None, help="额外冻结保护路径（可重复）")
+    repo_eval = repo_commands.add_parser(
+        "evaluate", help="使用冻结 SHA-256 校验的领域无关评估器评估工作树")
+    repo_eval.add_argument("--worktree", type=Path, required=True, help="候选工作树目录")
+    repo_eval.add_argument("--evaluator", type=Path, required=True, help="冻结评估器脚本路径")
+    repo_eval.add_argument("--expected-sha256", required=True, help="评估器脚本的预期 64 位 SHA-256")
+    repo_eval.add_argument(
+        "--kind", choices=("benchmark", "conservation", "external"), default="benchmark",
+        help="评估器类型（benchmark / conservation / external）")
+    repo_eval.add_argument("--evaluator-id", default=None, help="可选评估器 ID")
+    repo_eval.add_argument("--timeout", type=float, default=60.0, help="评估器超时时间（秒）")
     execute_design = research_commands.add_parser(
         "execute-design", help="在沙箱中执行匹配已预注册候选的冻结设计")
     execute_design.add_argument("run_dir", type=Path)
@@ -933,6 +952,77 @@ def main(argv=None):
                     with LiteratureGraphStore(args.index, readonly=True) as lit_store:
                         validation = validate_charter(raw_charter, lit_store)
                         result = validation.to_dict()
+            elif args.research_command == "repo":
+                from .research.repo_evolution import (
+                    MultiFileRepoEvolutionEngine,
+                    RepoEvolutionPolicy,
+                    RepoPatchSet,
+                    compute_repo_tree_sha256,
+                )
+                if args.repo_command == "apply-patch":
+                    patch_set = RepoPatchSet.from_json_file(args.patch)
+                    policy = RepoEvolutionPolicy(
+                        protected_paths=tuple(args.protected or ()),
+                    )
+                    engine = MultiFileRepoEvolutionEngine(args.repo, policy=policy)
+                    try:
+                        evo_res = engine.apply(
+                            patch_set,
+                            target_dir=args.out,
+                            cleanup_on_failure=True,
+                        )
+                        result = evo_res.to_dict()
+                    except ProtocolError as exc:
+                        result = {
+                            "ok": False,
+                            "rolled_back": True,
+                            "error": str(exc),
+                        }
+                else:
+                    from .research.domain_evaluators import (
+                        BenchmarkSuiteEvaluator,
+                        ConservationInvariantEvaluator,
+                        ExternalVerifierEvaluator,
+                    )
+                    eval_id = args.evaluator_id or f"{args.kind}:{args.evaluator.name}"
+                    tree_sha = (
+                        compute_repo_tree_sha256(args.worktree)
+                        if args.worktree.is_dir() and not args.worktree.is_symlink()
+                        else ""
+                    )
+                    if args.kind == "benchmark":
+                        evaluator = BenchmarkSuiteEvaluator(
+                            evaluator_id=eval_id,
+                            evaluator_path=args.evaluator,
+                            expected_sha256=args.expected_sha256,
+                            timeout_s=args.timeout,
+                        )
+                    elif args.kind == "conservation":
+                        evaluator = ConservationInvariantEvaluator(
+                            evaluator_id=eval_id,
+                            invariants=[],
+                            evaluator_path=args.evaluator,
+                            expected_sha256=args.expected_sha256,
+                            timeout_s=args.timeout,
+                        )
+                    else:
+                        evaluator = ExternalVerifierEvaluator(
+                            evaluator_id=eval_id,
+                            command=[
+                                sys.executable,
+                                str(args.evaluator.resolve()),
+                                "--worktree",
+                                "{worktree}",
+                            ],
+                            evaluator_path=args.evaluator,
+                            expected_sha256=args.expected_sha256,
+                            timeout_s=args.timeout,
+                        )
+                    receipt = evaluator.evaluate(
+                        args.worktree,
+                        candidate_tree_sha256=tree_sha,
+                    )
+                    result = receipt.to_dict()
             elif args.research_command == "init":
                 if bool(args.base_url) != bool(args.model):
                     raise ProtocolError("--base-url 和 --model 必须同时提供")
@@ -1612,6 +1702,12 @@ def main(argv=None):
             return 1
         if (args.command == "research" and args.research_command == "charter"
                 and args.charter_command == "verify" and not result.get("ok")):
+            return 1
+        if (args.command == "research" and args.research_command == "repo"
+                and args.repo_command == "apply-patch" and not result.get("ok")):
+            return 1
+        if (args.command == "research" and args.research_command == "repo"
+                and args.repo_command == "evaluate" and not result.get("passed")):
             return 1
         if args.command == "demo" and args.demo_command == "smoke" and not result.get("ok"):
             return 1
