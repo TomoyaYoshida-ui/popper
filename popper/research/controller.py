@@ -24,21 +24,71 @@ from .diagnostics import (extract_dev_split_policy,
                           generate_and_store_diagnostics, load_diagnostics,
                           partition_dev_rows, record_failure_diagnostic)
 from .models import EvidenceDrivenPolicy
-from .revisions import CodeEdit, RevisionStore, source_control_provenance
+from .revisions import (CodeEdit, RevisionStore,
+                        resolve_code_edit_replacement,
+                        source_control_provenance)
 from .runtime_facade import OPEN_PLANNING_PROTOCOL, REGISTERED_PLANNING_PROTOCOLS
 from .store import ResearchStore
 from .workers import (JobSpec, LocalWorker, TERMINAL_JOB_STATUSES, Worker,
                       job_invocation, staged_input_artifacts)
 
 
+def _format_execution_gate_hint(execution_gate, *, error_type=None):
+    """Build crisp, secret-free diagnostic feedback for worker execution failures."""
+    if error_type == "UnexecutedRevision":
+        if isinstance(execution_gate, dict):
+            if execution_gate.get("reason") == "trace_incomplete":
+                return (
+                    "Execution trace did not complete before exit; check for runtime, "
+                    "syntax, or import errors in the edited code."
+                )
+            files_info = execution_gate.get("files") or {}
+            unexecuted_parts = []
+            for rel_path in sorted(files_info):
+                row = files_info.get(rel_path) or {}
+                changed = row.get("changed_lines") or []
+                executed = row.get("executed_changed_lines") or []
+                if changed and not executed:
+                    line_preview = ", ".join(str(n) for n in changed[:12])
+                    if len(changed) > 12:
+                        line_preview += ", ..."
+                    unexecuted_parts.append(f"{rel_path} lines [{line_preview}]")
+            if unexecuted_parts:
+                return (
+                    f"Edited lines did not execute: {'; '.join(unexecuted_parts)}. "
+                    "If you added a new mode or branch, pass matching config_overrides "
+                    "(e.g. {'mode': '<new_mode>'}) or modify the currently active code path."
+                )
+        return (
+            "Edited code statements did not execute during dev evaluation. "
+            "Check config_overrides to ensure any new mode/branch is activated, "
+            "or edit the active code path directly."
+        )
+    if error_type in {
+        "SyntaxError", "IndentationError", "TabError", "ImportError",
+        "ModuleNotFoundError", "NameError", "TypeError", "AttributeError",
+        "KeyError", "ValueError", "ZeroDivisionError", "RuntimeError",
+    }:
+        return (
+            f"Worker execution failed with {error_type} before producing valid metrics; "
+            "fix the code edit or config_overrides and retry."
+        )
+    return None
+
+
 class RevisionExecutionError(ProtocolError):
     """A completed worker failure, eligible for bounded implementation repair."""
 
-    def __init__(self, revision_id, status, error_type):
+    def __init__(self, revision_id, status, error_type, *, execution_gate=None, detail=None):
         self.revision_id = revision_id
         self.status = status
         self.error_type = error_type
-        super().__init__(f"CodeRevision 执行失败: {status}/{error_type}")
+        self.execution_gate = execution_gate if isinstance(execution_gate, dict) else None
+        self.detail = detail if isinstance(detail, str) and detail.strip() else None
+        message = f"CodeRevision 执行失败: {status}/{error_type}"
+        if self.detail:
+            message = f"{message} ({self.detail})"
+        super().__init__(message)
 
 
 def research_lifecycle_phase(study_status, core_phase, decisions, *,
@@ -1273,6 +1323,7 @@ class ResearchController:
     def planning_runtime(self, *, session_id='default', profile='evidence_driven',
                          max_experiments=None, max_decisions=9,
                          synthesis_reserve_steps=None,
+                         max_engineering_retries=None,
                          allow_diagnostic_free_evolution: bool = False):
         """Shared typed planning boundary; it never authorizes confirmation."""
         if type(allow_diagnostic_free_evolution) is not bool:
@@ -1281,6 +1332,8 @@ class ResearchController:
         kwargs = {}
         if allow_diagnostic_free_evolution:
             kwargs['allow_diagnostic_free_evolution'] = True
+        if max_engineering_retries is not None:
+            kwargs['max_engineering_retries'] = max_engineering_retries
         return ResearchRuntime(self, session_id=session_id, profile=profile,
                                max_experiments=max_experiments, max_decisions=max_decisions,
                                synthesis_reserve_steps=synthesis_reserve_steps,
@@ -2107,6 +2160,21 @@ class ResearchController:
         validated = adapter.validate_evolution_proposal(
             proposal, parent_files=parent_files, parent_config=parent_config
         )
+        resolved_edits = []
+        for edit in proposal.code_edits:
+            norm_path = portable_path(edit.path)
+            parent_content = (
+                parent_files[norm_path]["content"]
+                if norm_path in parent_files
+                else None
+            )
+            resolved_replacement = resolve_code_edit_replacement(
+                edit, parent_content, path=norm_path or edit.path
+            )
+            orig_sha = edit.original_sha256
+            if orig_sha is None and norm_path in parent_files:
+                orig_sha = parent_files[norm_path]["sha256"]
+            resolved_edits.append((norm_path, resolved_replacement, orig_sha))
         child_identity = {
             "study_id": self.manifest["study_id"],
             "parent_hypothesis_id": parent_hid,
@@ -2116,22 +2184,19 @@ class ResearchController:
             "predictions": list(proposal.predictions),
             "edits": [
                 {
-                    "path": portable_path(edit.path),
-                    "replacement_sha256": digest(edit.replacement),
+                    "path": norm_path,
+                    "replacement_sha256": digest(resolved_replacement),
                 }
-                for edit in proposal.code_edits
+                for norm_path, resolved_replacement, _orig_sha in resolved_edits
             ],
             "config": validated["merged_config"],
         }
         child_hypothesis_id = "H-evo-" + digest(child_identity)[:16]
         child_design_id = _design_id(child_hypothesis_id, 1)
-        edits = []
-        for edit in proposal.code_edits:
-            norm_path = portable_path(edit.path)
-            orig_sha = edit.original_sha256
-            if orig_sha is None and norm_path in parent_files:
-                orig_sha = parent_files[norm_path]["sha256"]
-            edits.append(CodeEdit(norm_path, edit.replacement, orig_sha))
+        edits = [
+            CodeEdit(norm_path, resolved_replacement, orig_sha)
+            for norm_path, resolved_replacement, orig_sha in resolved_edits
+        ]
         return {
             "state": state,
             "adapter": adapter,
@@ -2145,14 +2210,61 @@ class ResearchController:
             "child_design_id": child_design_id,
         }
 
+    def _engineering_failure_run_count(self) -> int:
+        """Count pure implementation_failed dev designs with no recorded metric observation."""
+        study_id = self.manifest["study_id"]
+        control_id = self.manifest.get("control_hypothesis_id")
+        designs = {
+            d["design_id"]: d
+            for d in (self.store.list("design") or [])
+            if d.get("study_id") in {None, study_id} and isinstance(d.get("design_id"), str)
+        }
+        control_design_ids = {
+            did for did, d in designs.items()
+            if d.get("hypothesis_id") == control_id
+        }
+        if control_id:
+            control_design_ids.add("D-" + control_id.removeprefix("H-"))
+        observed_designs = set()
+        observed_runs = set()
+        for obs in (self.store.list("observation") or []):
+            if obs.get("study_id") not in {None, study_id}:
+                continue
+            if isinstance(obs.get("design_id"), str):
+                observed_designs.add(obs["design_id"])
+            if isinstance(obs.get("run_id"), str):
+                observed_runs.add(obs["run_id"])
+        failed_designs = set()
+        for run in (self.store.list("run") or []):
+            if run.get("study_id") not in {None, study_id}:
+                continue
+            rid = run.get("run_id", "")
+            if rid.startswith("RUN-confirm-") or rid.startswith("RUN-ext-"):
+                continue
+            if run.get("status") != RunStatus.IMPLEMENTATION_FAILED.value:
+                continue
+            did = run.get("design_id")
+            if not did or did in control_design_ids:
+                continue
+            design = designs.get(did)
+            if design and design.get("hypothesis_id") == control_id:
+                continue
+            if did in observed_designs or rid in observed_runs:
+                continue
+            failed_designs.add(did)
+        return len(failed_designs)
+
     def evolve_open_hypothesis(self, proposal, *, expected_version: int,
                                sandboxed: bool = True, parent_revision_id: str | None = None,
                                should_cancel=None,
-                               allow_diagnostic_free_evolution: bool = False) -> dict:
+                               allow_diagnostic_free_evolution: bool = False,
+                               max_engineering_retries: int = 4) -> dict:
         """Create, freeze, execute in sandbox, and independently score an evolved hypothesis."""
         self._require_writable()
         if type(allow_diagnostic_free_evolution) is not bool:
             raise ProtocolError("allow_diagnostic_free_evolution must be a bool (必须是布尔值)")
+        if type(max_engineering_retries) is not int or max_engineering_retries < 0:
+            raise ProtocolError("max_engineering_retries must be a non-negative integer")
         if not sandboxed:
             raise ProtocolError("自主生成代码只能使用 --sandbox，不能 trusted-local 执行")
         self._require_sandbox_backend()
@@ -2345,7 +2457,7 @@ class ResearchController:
         policy_summary = adapter.synthesis_policy()
         self.exp.authorize_autonomous_candidate(
             child_config,
-            max_dev_runs=max(1, int(state["spec"]["budget"])),
+            max_dev_runs=max(1, int(state["spec"]["budget"]) + max_engineering_retries),
             study_id=self.manifest["study_id"],
             policy_sha256=digest(policy_summary),
         )
@@ -2404,6 +2516,7 @@ class ResearchController:
             source="open_evolution",
         )
         ledger = self.store.budget(self.manifest["study_id"])
+        prior_engineering_failures = self._engineering_failure_run_count()
         core_rid = None
         core_prior = None
         core_state = None
@@ -2520,10 +2633,25 @@ class ResearchController:
                                 else RunStatus.IMPLEMENTATION_FAILED
                             )
                             self.store.runs.set_status(run_id, target)
+                            refund_engineering_retry = (
+                                target == RunStatus.IMPLEMENTATION_FAILED
+                                and prior_engineering_failures < max_engineering_retries
+                            )
                             if reservation and reservation["status"] == "reserved":
-                                ledger.settle(reservation["reservation_id"], 1.0)
+                                ledger.settle(
+                                    reservation["reservation_id"],
+                                    0.0 if refund_engineering_retry else 1.0,
+                                )
+                            gate = receipt.get("execution_gate")
+                            detail = _format_execution_gate_hint(
+                                gate, error_type=receipt.get("error_type")
+                            )
                             raise RevisionExecutionError(
-                                revision_id, receipt["status"], receipt.get("error_type")
+                                revision_id,
+                                receipt["status"],
+                                receipt.get("error_type"),
+                                execution_gate=gate,
+                                detail=detail,
                             )
                         predictions_dir = self.run_dir / "predictions" / run_id
                         predictions_dir.mkdir(parents=True, exist_ok=True)
@@ -2606,13 +2734,24 @@ class ResearchController:
             current = self.store.get("run", run_id)
             if current and current["status"] == RunStatus.RUNNING.value:
                 self.store.runs.set_status(run_id, RunStatus.IMPLEMENTATION_FAILED)
+                current = self.store.get("run", run_id)
             if core_rid is not None and core_prior is None:
                 try:
                     self.exp.fail_run(core_rid, type(error).__name__)
                 except Exception:
                     pass
+            has_recorded_obs = self._observation_for_design(child_design_id, "dev") is not None
+            refund_engineering_retry = (
+                not has_recorded_obs
+                and current is not None
+                and current.get("status") == RunStatus.IMPLEMENTATION_FAILED.value
+                and prior_engineering_failures < max_engineering_retries
+            )
             if reservation and reservation["status"] == "reserved":
-                ledger.settle(reservation["reservation_id"], 1.0)
+                ledger.settle(
+                    reservation["reservation_id"],
+                    0.0 if refund_engineering_retry else 1.0,
+                )
             self._record_dev_failure_diagnostic(
                 run_id=run_id,
                 design_id=child_design_id,

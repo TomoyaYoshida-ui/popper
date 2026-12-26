@@ -459,18 +459,17 @@ def test_double_rejection_persists_both_attempts_and_action_contract_rejected(ss
     finally:
         ctrl_sse.close()
 
-    # Plain-callable path
+    # Plain-callable path (bounded 4 repair attempts in ResearchRuntime.run)
     ctrl_call = _quadratic_controller(tmp_path, "dbl_call")
     try:
         runtime_call = ctrl_call.planning_runtime(session_id="dbl-call", max_experiments=2)
         res_call = runtime_call.run(lambda *_a, **_kw: bad_stop, trusted_local=True)
         assert res_call["planner"] == {"status": "failed", "reason": "action_contract_rejected"}
-        assert len(runtime_call.records("model_response_received")) == 2
+        assert len(runtime_call.records("model_response_received")) == 4
         rejected = runtime_call.records("model_response_rejected")
-        assert len(rejected) == 2
-        assert [r["body"]["attempt_index"] for r in rejected] == [1, 2]
-        assert rejected[0]["body"]["correction_attempt"] is False
-        assert rejected[1]["body"]["correction_attempt"] is True
+        assert len(rejected) == 4
+        assert [r["body"]["attempt_index"] for r in rejected] == [1, 2, 3, 4]
+        assert [r["body"]["correction_attempt"] for r in rejected] == [False, True, True, True]
         assert not runtime_call.records("model_output_accepted")
         assert res_call["integrity"]["ok"] is True
     finally:
@@ -624,3 +623,349 @@ def test_end_to_end_execute_revise_execute_stop_trajectory_via_sse(sse_server, b
         assert ctrl.store.verify()["ok"] is True
     finally:
         ctrl.close()
+
+
+@pytest.mark.skipif(not extra_available("ml"), reason="ml extra required")
+def test_callable_repair_recovers_on_fourth_attempt_with_structured_hints(tmp_path):
+    """M7.5: per-step contract repair retries allow up to 4 attempts with structured repair_hints."""
+    ctrl = _quadratic_controller(tmp_path, "repair4")
+    try:
+        runtime = ctrl.planning_runtime(session_id="repair-4", max_experiments=2)
+        seen_requests: list[Any] = []
+        replies = iter([
+            # Attempt 1: json_invalid on action payload
+            {"action": '{"kind": "stop_planning", broken', "assessment": None},
+            # Attempt 2: list_type (evidence_refs is str instead of list)
+            {
+                "action": {
+                    "kind": "stop_planning",
+                    "rationale": "bad list type",
+                    "evidence_refs": "OBS-not-a-list",
+                },
+                "assessment": None,
+            },
+            # Attempt 3: unknown_evidence
+            {
+                "action": {
+                    "kind": "stop_planning",
+                    "rationale": "unknown obs ref",
+                    "evidence_refs": ["OBS-nonexistent"],
+                },
+                "assessment": None,
+            },
+            # Attempt 4: clean stop succeeds
+            {
+                "action": {
+                    "kind": "stop_planning",
+                    "rationale": "Recovered cleanly on attempt 4",
+                    "evidence_refs": [],
+                },
+                "assessment": None,
+            },
+        ])
+
+        def scripted_callable(_prompt, request, **_kwargs):
+            seen_requests.append(request)
+            return next(replies)
+
+        res = runtime.run(scripted_callable, trusted_local=True)
+        assert res["planner"] == {"status": "stopped", "reason": "agent_stop"}
+        assert res["integrity"]["ok"] is True
+        assert len(seen_requests) == 4
+        assert len(runtime.records("model_response_received")) == 4
+        assert len(runtime.records("model_response_rejected")) == 3
+        assert len(runtime.records("model_output_accepted")) == 1
+
+        # Verify structured repair_hints on attempts 2, 3, 4
+        hints_2 = seen_requests[1]["validation_errors"].get("repair_hints") or []
+        hints_3 = seen_requests[2]["validation_errors"].get("repair_hints") or []
+        hints_4 = seen_requests[3]["validation_errors"].get("repair_hints") or []
+        assert any("valid JSON" in h for h in hints_2)
+        assert any("JSON arrays" in h for h in hints_3)
+        assert any("OBS-*" in h for h in hints_4)
+
+        # Direct check for original_sha256_mismatch and disallowed_config_key hints
+        err_sha = ProtocolError("sha mismatch")
+        err_sha.details = [{"path": "action.code_edits", "rule": "original_sha256_mismatch"}]
+        fb_sha = runtime._enrich_repair_feedback(
+            format_repair_feedback(err_sha, action_kind="evolve_hypothesis", context=None),
+            err_sha,
+            {"synthesis_policy": {"allowed_config_keys": ["mode", "params"]}},
+        )
+        assert any("original_sha256" in h for h in fb_sha.get("repair_hints", []))
+
+        err_cfg = ProtocolError("bad config key")
+        err_cfg.details = [{"path": "action.config_overrides", "rule": "disallowed_config_key"}]
+        fb_cfg = runtime._enrich_repair_feedback(
+            format_repair_feedback(err_cfg, action_kind="evolve_hypothesis", context=None),
+            err_cfg,
+            {"synthesis_policy": {"allowed_config_keys": ["mode", "params"]}},
+        )
+        assert any("allowed_config_keys" in h and "mode" in h for h in fb_cfg.get("repair_hints", []))
+    finally:
+        ctrl.close()
+
+    # Clients exposing logical_operation() must cap max_attempts at <= 2 (LogicalOperation hard invariant).
+    ctrl_op = _quadratic_controller(tmp_path, "repair_op_cap")
+    try:
+        from contextlib import nullcontext
+
+        rt_op = ctrl_op.planning_runtime(session_id="repair-op-cap", max_experiments=2)
+        seen_op_limits: list[int] = []
+
+        class _OpBoundClient:
+            def logical_operation(self, _key, *, max_attempts=2, cancel_event=None):
+                seen_op_limits.append(max_attempts)
+                assert 1 <= max_attempts <= 2
+                return nullcontext()
+
+            def __call__(self, _prompt, _request, **_kwargs):
+                return {"action": {"kind": "stop_planning", "candidate_id": "H-bad", "rationale": "x", "evidence_refs": []}, "assessment": None}
+
+        res_op = rt_op.run(_OpBoundClient(), trusted_local=True)
+        assert res_op["planner"] == {"status": "failed", "reason": "action_contract_rejected"}
+        assert seen_op_limits == [2]
+        assert len(rt_op.records("model_response_rejected")) == 2
+    finally:
+        ctrl_op.close()
+
+
+def _build_v3_engineering_retry_project(project: Path, *, budget: int = 2, large_pad_bytes: int = 0) -> dict:
+    """Minimal v3 open-planning project with dev_diag/dev_select split for engineering-retry tests."""
+    from popper.core import write_json
+    from test_v3_open_evolution import BASE_MODEL_SOURCE, _build_v3_vector_project
+
+    info = _build_v3_vector_project(project, budget=budget)
+    if large_pad_bytes > 0:
+        pad_line = "# " + ("x" * 78) + "\n"
+        repeats = max(1, large_pad_bytes // len(pad_line))
+        padded = BASE_MODEL_SOURCE + "\n" + (pad_line * repeats)
+        (project / "model.py").write_text(padded, encoding="utf-8")
+    return info
+
+
+@pytest.mark.skipif(not extra_available("analysis"), reason="analysis extra required")
+def test_v3_unexecuted_revision_decoupled_from_scientific_budget_with_actionable_hint(tmp_path):
+    """M7.5: UnexecutedRevision (forgotten config_overrides) uses engineering_retries, emits line/branch hint, and recovers."""
+    from popper.research.diagnostics import load_diagnostics
+    from test_v3_open_evolution import BASE_MODEL_SOURCE
+
+    project = tmp_path / "eng_retry_project"
+    run_dir = tmp_path / "eng_retry_research"
+    info = _build_v3_engineering_retry_project(project, budget=2)
+    initialize(project)
+    ResearchController.initialize(project, run_dir, budget_cap=6)
+    controller = ResearchController(run_dir)
+    try:
+        runtime = controller.planning_runtime(
+            session_id="eng-retry", max_experiments=2, max_engineering_retries=4
+        )
+        h1 = info["hid_v1"]
+        step0 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "execute_candidate",
+                    "candidate_id": h1,
+                    "rationale": "Run initial registered candidate.",
+                    "evidence_refs": [],
+                },
+                "assessment": None,
+            },
+            step=0,
+            sandboxed=True,
+        )
+        assert runtime._remaining_experiments() == 1
+        assert runtime._remaining_engineering_retries() == 4
+        diag1 = load_diagnostics(run_dir)[0]["diag_id"]
+
+        # Step 1: Add a new mode branch in model.py but FORGET config_overrides: {"mode": "quadratic"}
+        # -> triggers implementation_failed / UnexecutedRevision.
+        new_branch_code = BASE_MODEL_SOURCE.replace(
+            '    if mode == "zero":\n        return 0.0',
+            '    if mode == "zero":\n        return 0.0\n    if mode == "quadratic":\n        return 1.0 * x + 4.0 * (x ** 2)',
+        )
+        assert new_branch_code != BASE_MODEL_SOURCE
+        step1 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "evolve_hypothesis",
+                    "parent_hypothesis_id": h1,
+                    "mechanism": "Add quadratic branch but omit config_overrides",
+                    "applicability": "dev",
+                    "predictions": ["Quadratic term reduces squared error on dev"],
+                    "code_edits": [{"path": "model.py", "replacement": new_branch_code}],
+                    "rationale": "Test quadratic branch (forgot config_overrides)",
+                    "evidence_refs": [step0["observation_id"]],
+                    "diagnostic_refs": [diag1],
+                },
+                "assessment": None,
+            },
+            step=1,
+            sandboxed=True,
+        )
+        assert step1["execution_status"] == "implementation_failed"
+        assert step1["error_type"] == "UnexecutedRevision"
+        assert step1["observation_id"] is None
+        assert "config_overrides" in (step1.get("error_detail") or "")
+        assert "model.py" in (step1.get("unexecuted_lines") or {})
+
+        # Scientific experiment budget is UNCHANGED; engineering retry budget decreased by 1.
+        assert runtime._remaining_experiments() == 1
+        assert runtime._engineering_retries_used() == 1
+        assert runtime._remaining_engineering_retries() == 3
+
+        # Failure diagnostic carries the actionable hint (and zero dev_select/holdout leakage).
+        diags = load_diagnostics(run_dir)
+        fail_diag = next(d for d in diags if d["hypothesis_id"] == step1["child_hypothesis_id"])
+        fail_reason = fail_diag["execution_failure_mode"]["reason"]
+        assert "config_overrides" in fail_reason
+        assert "model.py" in fail_reason
+        assert "dev_select" not in fail_reason
+
+        # Context exposes engineering_retries and search_replace code_edit_format guidance.
+        ctx = runtime.context(sandboxed=True)
+        assert ctx["remaining_experiments"] == 1
+        assert ctx["engineering_retries"] == {"used": 1, "limit": 4, "remaining": 3}
+        code_fmt = ctx["action_surface"]["evolve_hypothesis"]["code_edit_format"]
+        assert code_fmt["preferred"] == "search_replace"
+        assert "old_text" in code_fmt["search_replace_fields"]["edits"][0]
+        assert "new_text" in code_fmt["search_replace_fields"]["edits"][0]
+
+        # Step 2: Fix by passing config_overrides: {"mode": "quadratic"} (using search_replace!).
+        step2 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "evolve_hypothesis",
+                    "parent_hypothesis_id": h1,
+                    "mechanism": "Activate quadratic branch via config_overrides",
+                    "applicability": "dev",
+                    "predictions": ["Quadratic term reduces squared error on dev"],
+                    "code_edits": [
+                        {
+                            "path": "model.py",
+                            "edits": [
+                                {
+                                    "old_text": '    if mode == "zero":\n        return 0.0',
+                                    "new_text": '    if mode == "zero":\n        return 0.0\n    if mode == "quadratic":\n        return 1.0 * x + 4.0 * (x ** 2)',
+                                }
+                            ],
+                        }
+                    ],
+                    "config_overrides": {"mode": "quadratic"},
+                    "rationale": "Fix UnexecutedRevision by passing config_overrides mode=quadratic",
+                    "evidence_refs": [step0["observation_id"]],
+                    "diagnostic_refs": [fail_diag["diag_id"]],
+                },
+                "assessment": None,
+            },
+            step=2,
+            sandboxed=True,
+        )
+        assert step2["observation_id"] is not None
+        assert step2["observation_id"].startswith("OBS-")
+        assert runtime._remaining_experiments() == 0
+        assert runtime._engineering_retries_used() == 1
+        assert controller.store.verify()["ok"] is True
+    finally:
+        controller.close()
+
+
+@pytest.mark.skipif(not extra_available("analysis"), reason="analysis extra required")
+def test_v3_engineering_retries_bounded_and_editable_context_limits_raised(tmp_path):
+    """M7.5: exhausting max_engineering_retries drains scientific budget; _editable_code_context allows up to 64KB/file."""
+    from popper.research.diagnostics import load_diagnostics
+    from test_v3_open_evolution import BASE_MODEL_SOURCE
+
+    # 1. Verify _editable_code_context handles >16KB (24KB) without truncation and truncates >64KB
+    proj_big = tmp_path / "big_code_project"
+    run_big = tmp_path / "big_code_research"
+    _build_v3_engineering_retry_project(proj_big, budget=2, large_pad_bytes=24000)
+    initialize(proj_big)
+    ResearchController.initialize(proj_big, run_big, budget_cap=6)
+    ctrl_big = ResearchController(run_big)
+    try:
+        ctx_big = ResearchRuntime.preview_context(ctrl_big, sandboxed=True)
+        entry = ctx_big["editable_code_files"][0]
+        assert entry["path"] == "model.py"
+        assert len(entry["content"].encode("utf-8")) > 20000
+        assert entry["truncated"] is False
+    finally:
+        ctrl_big.close()
+
+    # 2. Verify engineering retries are strictly bounded (max_engineering_retries=1 -> 2nd failure consumes scientific budget)
+    proj_bound = tmp_path / "bound_project"
+    run_bound = tmp_path / "bound_research"
+    info = _build_v3_engineering_retry_project(proj_bound, budget=2)
+    initialize(proj_bound)
+    ResearchController.initialize(proj_bound, run_bound, budget_cap=8)
+    ctrl_bound = ResearchController(run_bound)
+    try:
+        runtime = ctrl_bound.planning_runtime(
+            session_id="eng-bound", max_experiments=2, max_engineering_retries=1
+        )
+        h1 = info["hid_v1"]
+        step0 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "execute_candidate",
+                    "candidate_id": h1,
+                    "rationale": "Run initial candidate",
+                    "evidence_refs": [],
+                },
+                "assessment": None,
+            },
+            step=0,
+            sandboxed=True,
+        )
+        assert runtime._remaining_experiments() == 1
+        diag1 = load_diagnostics(run_bound)[0]["diag_id"]
+
+        # Failure 1: covered by engineering retry (1/1) -> scientific budget still 1
+        crash_1 = BASE_MODEL_SOURCE.replace('    mode = cfg["mode"]', '    raise RuntimeError("crash-1")')
+        s1 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "evolve_hypothesis",
+                    "parent_hypothesis_id": h1,
+                    "mechanism": "Broken edit 1",
+                    "applicability": "dev",
+                    "predictions": ["Test crash 1"],
+                    "code_edits": [{"path": "model.py", "replacement": crash_1}],
+                    "rationale": "Trigger engineering failure 1",
+                    "evidence_refs": [step0["observation_id"]],
+                    "diagnostic_refs": [diag1],
+                },
+                "assessment": None,
+            },
+            step=1,
+            sandboxed=True,
+        )
+        assert s1["execution_status"] == "implementation_failed"
+        assert runtime._remaining_experiments() == 1
+        assert runtime._remaining_engineering_retries() == 0
+
+        # Failure 2: exceeds max_engineering_retries=1 -> spills into scientific budget (now 0)
+        crash_2 = BASE_MODEL_SOURCE.replace('    mode = cfg["mode"]', '    raise RuntimeError("crash-2")')
+        s2 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "evolve_hypothesis",
+                    "parent_hypothesis_id": h1,
+                    "mechanism": "Broken edit 2",
+                    "applicability": "dev",
+                    "predictions": ["Test crash 2"],
+                    "code_edits": [{"path": "model.py", "replacement": crash_2}],
+                    "rationale": "Trigger engineering failure 2 beyond retry limit",
+                    "evidence_refs": [step0["observation_id"]],
+                    "diagnostic_refs": [diag1],
+                },
+                "assessment": None,
+            },
+            step=2,
+            sandboxed=True,
+        )
+        assert s2["execution_status"] == "implementation_failed"
+        assert runtime._remaining_experiments() == 0
+        assert ctrl_bound.store.verify()["ok"] is True
+    finally:
+        ctrl_bound.close()

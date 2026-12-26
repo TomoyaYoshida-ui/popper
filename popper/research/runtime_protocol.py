@@ -12,7 +12,8 @@ import re
 from typing import Annotated, Any, Literal
 
 from pydantic import (AfterValidator, BaseModel, ConfigDict, Field,
-                      StringConstraints, TypeAdapter, ValidationError)
+                      StringConstraints, TypeAdapter, ValidationError,
+                      model_validator)
 
 from ..core import ProtocolError
 
@@ -66,19 +67,49 @@ class ReviseHypothesis(RuntimeProposal):
     evidence_refs: EvidenceRefs = Field(description="References justifying the revision proposal.")
 
 
+class SearchReplaceEdit(RuntimeProposal):
+    """One deterministic search-and-replace hunk applied sequentially to a Python file."""
+
+    old_text: NonBlankText = Field(
+        description="Exact existing code snippet to match uniquely in the target file."
+    )
+    new_text: Annotated[str, StringConstraints(strict=True)] = Field(
+        description="Replacement code snippet (may be empty string to delete old_text)."
+    )
+
+
 class CodeEditProposal(RuntimeProposal):
-    """Proposed replacement source for a single allowed Python file."""
+    """Proposed code change for a single allowed Python file.
+
+    Prefer `edits` (ordered search-and-replace hunks) over whole-file `replacement`.
+    Provide exactly one of `edits` or `replacement`.
+    """
 
     path: NonBlankText = Field(
         description="Relative Python file path within the allowed code files."
     )
-    replacement: NonBlankText = Field(
-        description="Complete replacement Python source code for this file."
+    edits: Annotated[list[SearchReplaceEdit], Field(min_length=1)] | None = Field(
+        default=None,
+        description="Preferred: ordered list of exact search-and-replace hunks applied to the parent file.",
+    )
+    replacement: NonBlankText | None = Field(
+        default=None,
+        description="Alternative: complete replacement Python source code for this file.",
     )
     original_sha256: NonBlankText | None = Field(
         default=None,
         description="Optional SHA-256 hex digest of the parent file being modified.",
     )
+
+    @model_validator(mode="after")
+    def _require_edits_or_replacement(self) -> "CodeEditProposal":
+        has_edits = self.edits is not None
+        has_replacement = self.replacement is not None
+        if has_edits == has_replacement:
+            raise ValueError(
+                "Provide exactly one of 'edits' (search-and-replace hunks) or 'replacement' (full file)."
+            )
+        return self
 
 
 class EvolveHypothesis(RuntimeProposal):
@@ -245,9 +276,9 @@ _OPEN_ACTION_ADAPTER = TypeAdapter(OpenRuntimeAction)
 _SAFE_PATH_COMPONENTS = frozenset(
     {"action", "assessment", "execute_candidate", "revise_hypothesis",
      "evolve_hypothesis", "stop_planning"}
-    | {name for model in (ExecuteCandidate, ReviseHypothesis, CodeEditProposal,
-                          EvolveHypothesis, StopPlanning, AgentAssessment,
-                          DecisionEnvelope, EvolveHypothesisEnvelope)
+    | {name for model in (ExecuteCandidate, ReviseHypothesis, SearchReplaceEdit,
+                          CodeEditProposal, EvolveHypothesis, StopPlanning,
+                          AgentAssessment, DecisionEnvelope, EvolveHypothesisEnvelope)
        for name in model.model_fields}
 )
 _SAFE_FEEDBACK_SEGMENTS = _SAFE_PATH_COMPONENTS | frozenset({
@@ -562,7 +593,7 @@ __all__ = [
     "AgentAssessment", "CodeEditProposal", "DecisionEnvelope", "EvolveHypothesis",
     "EvolveHypothesisEnvelope", "ExecuteCandidate", "ExecuteCandidateEnvelope",
     "OpenRuntimeAction", "ReviseHypothesis", "ReviseHypothesisEnvelope",
-    "RuntimeAction", "StopPlanning", "StopPlanningEnvelope",
+    "RuntimeAction", "SearchReplaceEdit", "StopPlanning", "StopPlanningEnvelope",
     "action_tool_schemas", "decision_instructions", "decision_schema",
     "format_repair_feedback", "normalize_tool_payload", "parse_action",
     "parse_assessment", "parse_decision", "v3_action_tool_schemas",

@@ -53,6 +53,8 @@ class ResearchRuntime:
     def __init__(self, controller, *, session_id='default', profile='evidence_driven',
                  max_experiments=None, max_decisions=9,
                  synthesis_reserve_steps: int | None = None,
+                 max_engineering_retries: int | None = None,
+                 max_repair_attempts: int = 4,
                  allow_diagnostic_free_evolution: bool = False):
         self.controller = controller
         self.store = controller.store
@@ -66,7 +68,10 @@ class ResearchRuntime:
             raise ProtocolError('Unknown planning profile')
         if type(allow_diagnostic_free_evolution) is not bool:
             raise ProtocolError('allow_diagnostic_free_evolution must be a bool')
+        if type(max_repair_attempts) is not int or max_repair_attempts < 1:
+            raise ProtocolError('max_repair_attempts must be a positive integer')
         self.allow_diagnostic_free_evolution = allow_diagnostic_free_evolution
+        self.max_repair_attempts = max_repair_attempts
         self.profile = profile
         cap = self.adapter.spec['budget']
         self.max_experiments = cap if max_experiments is None else max_experiments
@@ -81,6 +86,12 @@ class ResearchRuntime:
             if type(synthesis_reserve_steps) is not int:
                 raise ProtocolError('synthesis_reserve_steps must be an integer')
             self.synthesis_reserve_steps = max(0, synthesis_reserve_steps)
+        if max_engineering_retries is None:
+            self.max_engineering_retries = 4 if is_open else 0
+        else:
+            if type(max_engineering_retries) is not int or max_engineering_retries < 0:
+                raise ProtocolError('max_engineering_retries must be a non-negative integer')
+            self.max_engineering_retries = max_engineering_retries
         manifest_path = getattr(controller, 'manifest_path', None)
         if manifest_path is not None and Path(manifest_path).is_file():
             manifest_sha = digest(read_json(manifest_path))
@@ -96,6 +107,8 @@ class ResearchRuntime:
         }
         if is_open or self.synthesis_reserve_steps > 0:
             binding['synthesis_reserve_steps'] = self.synthesis_reserve_steps
+        if is_open or self.max_engineering_retries > 0:
+            binding['max_engineering_retries'] = self.max_engineering_retries
         if self.allow_diagnostic_free_evolution:
             binding['allow_diagnostic_free_evolution'] = True
         old = self._record('session', 'binding')
@@ -122,6 +135,8 @@ class ResearchRuntime:
         runtime.max_experiments = runtime.adapter.spec['budget']
         is_open = controller.uses_open_planning() if hasattr(controller, 'uses_open_planning') else False
         runtime.synthesis_reserve_steps = 1 if is_open else 0
+        runtime.max_engineering_retries = 4 if is_open else 0
+        runtime.max_repair_attempts = 4
         return runtime._build_context(trusted_local=trusted_local, sandboxed=sandboxed)
 
     def _build_context(self, *, trusted_local=False, sandboxed=True):
@@ -177,7 +192,8 @@ class ResearchRuntime:
                 result.append({'hypothesis_id': hid, 'observation_id': observation['observation_id']})
         return result
 
-    def _dev_runs_consumed(self):
+    def _dev_run_partition(self):
+        """Partition non-control dev designs into scientific runs vs pure engineering failures."""
         control_id = self.controller.manifest.get('control_hypothesis_id')
         designs = {
             d['design_id']: d
@@ -190,18 +206,29 @@ class ResearchRuntime:
         }
         if control_id:
             control_design_ids.add('D-' + control_id.removeprefix('H-'))
-        consumed = set()
-        valid_statuses = {
-            'queued', 'running', 'succeeded',
-            'implementation_failed', 'infrastructure_failed', 'cancelled',
+        observed_designs = set()
+        observed_runs = set()
+        for obs in (self.store.list('observation') or []):
+            if obs.get('study_id') not in {None, self.study_id}:
+                continue
+            if isinstance(obs.get('design_id'), str):
+                observed_designs.add(obs['design_id'])
+            if isinstance(obs.get('run_id'), str):
+                observed_runs.add(obs['run_id'])
+        always_scientific_statuses = {
+            'queued', 'running', 'succeeded', 'infrastructure_failed', 'cancelled',
         }
+        scientific_designs = set()
+        pure_eng_failure_designs = []
+        pure_eng_seen = set()
         for run in (self.store.list('run') or []):
             if run.get('study_id') not in {None, self.study_id}:
                 continue
             run_id = run.get('run_id', '')
             if run_id.startswith('RUN-confirm-') or run_id.startswith('RUN-ext-'):
                 continue
-            if run.get('status') not in valid_statuses:
+            status = run.get('status')
+            if status not in always_scientific_statuses and status != 'implementation_failed':
                 continue
             did = run.get('design_id')
             if not did or did in control_design_ids:
@@ -209,7 +236,29 @@ class ResearchRuntime:
             design = designs.get(did)
             if design and design.get('hypothesis_id') == control_id:
                 continue
-            consumed.add(did)
+            if status == 'implementation_failed' and did not in observed_designs and run_id not in observed_runs:
+                if did not in pure_eng_seen:
+                    pure_eng_seen.add(did)
+                    pure_eng_failure_designs.append(did)
+            else:
+                scientific_designs.add(did)
+        pure_eng_only = [did for did in pure_eng_failure_designs if did not in scientific_designs]
+        return scientific_designs, pure_eng_only
+
+    def _engineering_retries_used(self):
+        _, pure_eng_only = self._dev_run_partition()
+        return len(pure_eng_only)
+
+    def _remaining_engineering_retries(self):
+        limit = getattr(self, 'max_engineering_retries', 0)
+        return max(0, limit - self._engineering_retries_used())
+
+    def _dev_runs_consumed(self):
+        scientific_designs, pure_eng_only = self._dev_run_partition()
+        limit = getattr(self, 'max_engineering_retries', 0)
+        consumed = set(scientific_designs)
+        if len(pure_eng_only) > limit:
+            consumed.update(pure_eng_only[limit:])
         return consumed
 
     def _is_open_planning(self):
@@ -483,6 +532,26 @@ class ResearchRuntime:
                     'available_diagnostic_refs': available_diag_refs,
                     'allowed_code_files': synth_policy['allowed_code_files'],
                     'file_hashes': code_file_hashes,
+                    'code_edit_format': {
+                        'preferred': 'search_replace',
+                        'search_replace_fields': {
+                            'path': 'Relative file path from allowed_code_files',
+                            'edits': [
+                                {
+                                    'old_text': 'Exact unique snippet from editable_code_files to replace',
+                                    'new_text': 'Replacement snippet',
+                                }
+                            ],
+                            'original_sha256': 'Optional sha256 from file_hashes or editable_code_files',
+                        },
+                        'legacy_whole_file_field': (
+                            'replacement (optional whole-file fallback; never combine edits and replacement)'
+                        ),
+                        'execution_tip': (
+                            'Every edited statement must execute during dev evaluation; if you add a new '
+                            'mode/branch, pass matching config_overrides or edit the active branch directly.'
+                        ),
+                    },
                     'required_fields': [
                         'kind', 'parent_hypothesis_id', 'mechanism', 'applicability',
                         'predictions', 'code_edits', 'rationale', 'evidence_refs',
@@ -597,10 +666,17 @@ class ResearchRuntime:
                       remaining_experiments=remaining),
                   'remaining_experiments': remaining}
         if is_open:
+            eng_used = self._engineering_retries_used()
+            eng_limit = getattr(self, 'max_engineering_retries', 0)
             result['planning_protocol'] = OPEN_PLANNING_PROTOCOL
             result['sandbox_tier'] = sandbox.sandbox_tier()
             result['synthesis_policy'] = synth_policy
             result['multiplicity'] = self.adapter.multiplicity_summary()
+            result['engineering_retries'] = {
+                'used': eng_used,
+                'limit': eng_limit,
+                'remaining': max(0, eng_limit - eng_used),
+            }
             result['editable_code_files'] = self._editable_code_context(
                 synth_policy.get('allowed_code_files') or [],
                 code_file_hashes,
@@ -611,8 +687,8 @@ class ResearchRuntime:
 
     def _editable_code_context(self, allowed_files, code_file_hashes):
         """Project bounded read-only source of allowed_code_files for v3 open evolution."""
-        max_file_bytes = 16384
-        max_total_bytes = 32768
+        max_file_bytes = 65536
+        max_total_bytes = 131072
         project_root = Path(self.controller.project).resolve()
         entries = []
         total_bytes = 0
@@ -1011,6 +1087,7 @@ class ResearchRuntime:
                         expected_version=self.store.get('study', self.study_id)['state_version'],
                         sandboxed=True,
                         should_cancel=should_cancel,
+                        max_engineering_retries=getattr(self, 'max_engineering_retries', 4),
                         **evolve_kwargs,
                     )
                     extra_result_fields = {
@@ -1024,6 +1101,20 @@ class ResearchRuntime:
                         'execution_status': err.status,
                         'error_type': err.error_type,
                     }
+                    if getattr(err, 'detail', None):
+                        extra_result_fields['error_detail'] = err.detail
+                    gate = getattr(err, 'execution_gate', None)
+                    if isinstance(gate, dict) and err.error_type == 'UnexecutedRevision':
+                        files_info = gate.get('files') or {}
+                        unexecuted_lines = {
+                            rel_path: list(row.get('changed_lines') or [])
+                            for rel_path, row in sorted(files_info.items())
+                            if isinstance(row, dict)
+                            and row.get('changed_lines')
+                            and not row.get('executed_changed_lines')
+                        }
+                        if unexecuted_lines:
+                            extra_result_fields['unexecuted_lines'] = unexecuted_lines
         elif recovered and isinstance(action, ExecuteCandidate):
             # A saved observation proves execution, not completion of every
             # independent comparison. The public cached path fills missing
@@ -1062,6 +1153,10 @@ class ResearchRuntime:
         rejection = None
         if self._record('assessment_rejected', step) and body.get('assessment') is None:
             rejection = 'assessment rejected: not bound to verified evidence'
+        elif body.get('execution_status') == 'implementation_failed':
+            err_type = body.get('error_type') or 'implementation_failed'
+            err_detail = body.get('error_detail')
+            rejection = f'{err_type}: {err_detail}' if err_detail else f'execution failed: {err_type}'
         judgments = None
         observation_id = body.get('observation_id')
         hid = (
@@ -1079,6 +1174,75 @@ class ResearchRuntime:
             action=action, assessment=body.get('assessment'),
             observation_id=observation_id, judgments=judgments,
             rejection=rejection)
+
+    def _v3_decision_instructions(self):
+        return (
+            decision_instructions()
+            + "\nOpen evolution (research-runtime/v3) guidance: "
+            "Prefer compact search_replace patches in code_edits using "
+            "{\"path\": \"...\", \"edits\": [{\"old_text\": \"...\", \"new_text\": \"...\"}]} "
+            "(each old_text must match verbatim exactly once in the target file; never combine edits and replacement). "
+            "Every edited statement must execute during dev evaluation: if you add a new mode or branch, "
+            "pass matching config_overrides or edit the active branch directly to avoid UnexecutedRevision. "
+            "Pure engineering failures before valid metric observation use bounded engineering_retries "
+            "without consuming scientific experiment budget."
+        )
+
+    def _enrich_repair_feedback(self, feedback, error, context):
+        """Attach secret-free actionable repair hints for common contract failures."""
+        enriched = dict(feedback)
+        rules = {
+            item.get('rule')
+            for item in (enriched.get('validation_errors') or [])
+            if isinstance(item, dict) and isinstance(item.get('rule'), str)
+        }
+        hints = []
+        if 'json_invalid' in rules:
+            hints.append(
+                'Return strictly valid JSON (no trailing commas, unescaped newlines, or truncated strings). '
+                'For code_edits, prefer compact search_replace edits=[{old_text, new_text}] instead of full-file replacement.'
+            )
+        if 'original_sha256_mismatch' in rules:
+            hints.append(
+                'original_sha256 did not match the current parent file; copy the exact sha256 from '
+                'context.editable_code_files or context.action_surface.evolve_hypothesis.file_hashes (or omit original_sha256).'
+            )
+        if 'disallowed_config_key' in rules or 'forbidden_config_key' in rules:
+            allowed_keys = (
+                (context.get('synthesis_policy') or {}).get('allowed_config_keys')
+                if isinstance(context, dict) else None
+            )
+            if isinstance(allowed_keys, list) and allowed_keys:
+                hints.append(
+                    'config_overrides may only use allowed_config_keys '
+                    f'{allowed_keys} and must never use keys starting with "_".'
+                )
+            else:
+                hints.append(
+                    'config_overrides contains a disallowed key; only use keys permitted by '
+                    'synthesis_policy.allowed_config_keys and never keys starting with "_".'
+                )
+        if 'unknown_evidence' in rules or 'evidence_required' in rules:
+            hints.append(
+                'evidence_refs must cite exact verified OBS-* IDs from available_evidence_refs.'
+            )
+        if 'list_type' in rules:
+            hints.append(
+                'List fields (e.g. predictions, evidence_refs, diagnostic_refs, code_edits, edits) '
+                'must be JSON arrays [...], not a string or scalar.'
+            )
+        if rules & {'search_replace_not_found', 'search_replace_ambiguous', 'ambiguous_edit_mode'}:
+            hints.append(
+                'For search_replace edits, each old_text must match verbatim exactly once in the target file '
+                '(include enough surrounding context to be unique), and never specify both edits and replacement.'
+            )
+        if 'diagnostic_ref_required' in rules or 'unknown_diagnostic' in rules:
+            hints.append(
+                'diagnostic_refs must cite exact DIAG-* IDs from available_diagnostic_refs.'
+            )
+        if hints:
+            enriched['repair_hints'] = hints
+        return enriched
 
     def run(self, client=None, *, candidate_order=None, trusted_local=False,
             sandboxed=False, should_cancel=None, on_progress=None,
@@ -1146,17 +1310,25 @@ class ResearchRuntime:
                             on_event=persist, logical_request_id=key, on_progress=on_progress,
                             cancel_event=cancel)
                     else:
-                        operation = (client.logical_operation(key, max_attempts=2, cancel_event=cancel)
-                                     if inspect.getattr_static(client, 'logical_operation', None) is not None else nullcontext())
+                        max_attempts = getattr(self, 'max_repair_attempts', 4)
+                        has_logical_op = inspect.getattr_static(client, 'logical_operation', None) is not None
+                        if has_logical_op:
+                            max_attempts = min(max_attempts, 2)
+                        operation = (client.logical_operation(key, max_attempts=max_attempts, cancel_event=cancel)
+                                     if has_logical_op else nullcontext())
                         with operation:
-                            prompt = (planning_prompt if isinstance(planning_prompt, str)
-                                      and planning_prompt.strip() else decision_instructions())
+                            is_open_ctx = context.get('planning_protocol') == OPEN_PLANNING_PROTOCOL
+                            prompt = (
+                                planning_prompt if isinstance(planning_prompt, str)
+                                and planning_prompt.strip()
+                                else (self._v3_decision_instructions() if is_open_ctx else decision_instructions())
+                            )
                             allowed_kinds = (
                                 {'execute_candidate', 'evolve_hypothesis', 'stop_planning'}
-                                if context.get('planning_protocol') == OPEN_PLANNING_PROTOCOL
+                                if is_open_ctx
                                 else {'execute_candidate', 'revise_hypothesis', 'stop_planning'}
                             )
-                            for repair in range(2):
+                            for repair in range(max_attempts):
                                 attempt_index = repair + 1
                                 request = context if repair == 0 else {'context': context, 'validation_errors': feedback}
                                 payload = client(prompt, request,
@@ -1215,8 +1387,12 @@ class ResearchRuntime:
                                             'no_fulltext_hits'}
                                            for item in details):
                                         raise
-                                    feedback = format_repair_feedback(
-                                        error, action_kind=action_kind, context=context,
+                                    feedback = self._enrich_repair_feedback(
+                                        format_repair_feedback(
+                                            error, action_kind=action_kind, context=context,
+                                        ),
+                                        error,
+                                        context,
                                     )
                                     rejected_id = digest({
                                         'kind': 'model_response_rejected',
@@ -1229,12 +1405,12 @@ class ResearchRuntime:
                                         'attempt_index': attempt_index,
                                         'logical_request_id': key,
                                         'consumed_send': True,
-                                        'correction_attempt': attempt_index == 2,
+                                        'correction_attempt': attempt_index > 1,
                                         'action_kind': action_kind,
                                         'details': feedback['validation_errors'],
                                         'response_sha256': response_sha256,
                                     })
-                                    if repair:
+                                    if attempt_index >= max_attempts:
                                         error.category = getattr(error, 'category', None) or 'action_contract_rejected'
                                         raise
                 self.apply_proposal(payload, step=step, trusted_local=trusted_local,

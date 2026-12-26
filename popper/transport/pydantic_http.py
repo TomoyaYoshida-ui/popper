@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
+import random
 import re
 import time
 from typing import Any
@@ -22,6 +23,45 @@ from openai import AsyncOpenAI
 from ..core import ProtocolError, canonical
 from ..request_lifecycle import RequestFailure
 from .logical_operation import LogicalOperation
+
+
+DEFAULT_BACKOFF_BASE_SECONDS = 0.5
+DEFAULT_BACKOFF_MAX_SECONDS = 8.0
+DEFAULT_BACKOFF_JITTER_RATIO = 0.25
+
+_PRE_SEND_RETRYABLE_CATEGORIES = frozenset({
+    'connection_failure',
+    'connect_timeout',
+    'read_timeout',
+    'stream_interrupted',
+})
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
+_POST_SEND_PRE_OUTPUT_RETRYABLE_CATEGORIES = frozenset({
+    'temporary_service',
+    'read_timeout',
+    'stream_interrupted',
+})
+
+
+def _backoff_delay(retry_number: int, *, base: float, max_delay: float, jitter_ratio: float) -> float:
+    raw = min(max_delay, base * (2 ** max(0, retry_number - 1)))
+    if raw <= 0:
+        return 0.0
+    jitter = random.uniform(0.0, raw * jitter_ratio) if jitter_ratio > 0 else 0.0
+    return raw + jitter
+
+
+async def _cancellable_sleep(operation: LogicalOperation, seconds: float) -> None:
+    if seconds <= 0:
+        operation.check()
+        return
+    end = min(time.monotonic() + seconds, operation.deadline)
+    while True:
+        operation.check()
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(0.05, remaining))
 
 
 def _category(error: BaseException) -> str:
@@ -124,11 +164,13 @@ class AttemptReceipt:
 
 
 class BudgetedAsyncTransport(httpx.AsyncBaseTransport):
-    """One reservation per dispatch, with no autonomous transport retries."""
+    """One reservation per dispatch, with bounded exponential backoff retries for transient transport faults."""
 
     def __init__(self, operation: LogicalOperation, request_budget=None, *, inner=None,
                  diagnostics_dir=None, on_progress=None, on_event=None, api_key=None,
-                 wire_limit=8_000_000):
+                 wire_limit=8_000_000, backoff_base: float = DEFAULT_BACKOFF_BASE_SECONDS,
+                 backoff_max: float = DEFAULT_BACKOFF_MAX_SECONDS,
+                 backoff_jitter: float = DEFAULT_BACKOFF_JITTER_RATIO):
         self.operation = operation
         self.request_budget = request_budget
         self.inner = inner or httpx.AsyncHTTPTransport(retries=0)
@@ -137,9 +179,30 @@ class BudgetedAsyncTransport(httpx.AsyncBaseTransport):
         self.on_event = on_event
         self.api_key = api_key
         self.wire_limit = wire_limit
+        self.backoff_base = max(0.0, float(backoff_base))
+        self.backoff_max = max(0.0, float(backoff_max))
+        self.backoff_jitter = max(0.0, float(backoff_jitter))
         self.attempts: list[AttemptReceipt] = []
         self.last_attempt: AttemptReceipt | None = None
         self._last_progress = operation.started
+
+    def _should_retry_transport(self, attempt: AttemptReceipt, category: str | None) -> tuple[bool, bool]:
+        """Return (should_retry, pre_output_retry) while preserving usage accounting invariants."""
+        if self.operation.remaining_unsent_retries <= 0 or attempt.output_started:
+            return False, False
+        if not attempt.sent and category in _PRE_SEND_RETRYABLE_CATEGORIES:
+            return True, False
+        reserve_mode = (
+            self.request_budget is None
+            or self.request_budget.unknown_usage_policy == 'reserve'
+        )
+        if not reserve_mode:
+            return False, False
+        if attempt.http_status in _TRANSIENT_HTTP_STATUSES:
+            return True, True
+        if category in _POST_SEND_PRE_OUTPUT_RETRYABLE_CATEGORIES:
+            return True, True
+        return False, False
 
     def _progress(self, state, attempt):
         if self.on_progress:
@@ -191,89 +254,111 @@ class BudgetedAsyncTransport(httpx.AsyncBaseTransport):
             raise ProtocolError('模型请求必须是 JSON 对象') from None
         if not isinstance(body, dict):
             raise ProtocolError('模型请求必须是 JSON 对象')
-        return await self._dispatch(request, body, unsent_retry=False)
+        return await self._dispatch(request, body)
 
-    async def _dispatch(self, request, body, *, unsent_retry):
-        attempt_index = (self.operation.claim_unsent_retry() if unsent_retry
-                         else self.operation.claim_attempt())
-        attempt = AttemptReceipt(self.operation.key, attempt_index,
-                                 hashlib.sha256(canonical(body).encode()).hexdigest(),
-                                 is_stream=body.get('stream') is True)
-        if self.request_budget:
-            attempt.request_id = self.request_budget.reserve(
-                body, logical_request_id=self.operation.key, attempt_index=attempt_index)
-        self.attempts.append(attempt)
-        self.last_attempt = attempt
-        attempt.request_keys = sorted(body)
-        attempt.transport_phase = 'connecting'
-        # Native HTTPX/httpcore trace callbacks establish the actual dispatch
-        # boundary. Unknown injected transports are conservatively marked sent.
-        native = isinstance(self.inner, httpx.AsyncHTTPTransport)
-        attempt.sent = not native
-        async def trace(event, _info):
-            if event.endswith('send_request_headers.started'):
+    async def _dispatch(self, request, body):
+        retry_number = 0
+        pre_output_retry = False
+        while True:
+            attempt_index = (self.operation.claim_unsent_retry() if retry_number > 0
+                             else self.operation.claim_attempt())
+            attempt = AttemptReceipt(self.operation.key, attempt_index,
+                                     hashlib.sha256(canonical(body).encode()).hexdigest(),
+                                     is_stream=body.get('stream') is True)
+            if self.request_budget:
+                attempt.request_id = self.request_budget.reserve(
+                    body, logical_request_id=self.operation.key,
+                    attempt_index=attempt_index, pre_output_retry=pre_output_retry)
+            self.attempts.append(attempt)
+            self.last_attempt = attempt
+            attempt.request_keys = sorted(body)
+            attempt.transport_phase = 'connecting'
+            # Native HTTPX/httpcore trace callbacks establish the actual dispatch
+            # boundary. Unknown injected transports are conservatively marked sent.
+            native = isinstance(self.inner, httpx.AsyncHTTPTransport)
+            attempt.sent = not native
+            async def trace(event, _info, _attempt=attempt):
+                if event.endswith('send_request_headers.started'):
+                    _attempt.sent = True
+                    _attempt.connected = True
+                    _attempt.last_data = time.monotonic()
+                    _attempt.transport_phase = 'sent'
+                elif event.endswith(('connect_tcp.complete', 'connect_unix_socket.complete', 'start_tls.complete')):
+                    _attempt.connected = True
+                    _attempt.last_data = time.monotonic()
+                    _attempt.transport_phase = 'connected'
+            request.extensions['trace'] = trace
+            request.extensions['timeout'] = {
+                'connect': self.operation.limits.connect, 'read': self.operation.limits.idle,
+                'write': self.operation.limits.idle, 'pool': self.operation.limits.connect,
+            }
+            self._progress('waiting', attempt)
+            retry_after_seconds: float | None = None
+            try:
+                self.operation.check()
+                response = await self._bounded(self.inner.handle_async_request(request), attempt, connecting=True)
                 attempt.sent = True
                 attempt.connected = True
                 attempt.last_data = time.monotonic()
-                attempt.transport_phase = 'sent'
-            elif event.endswith(('connect_tcp.complete', 'connect_unix_socket.complete', 'start_tls.complete')):
-                attempt.connected = True
-                attempt.last_data = time.monotonic()
-                attempt.transport_phase = 'connected'
-        request.extensions['trace'] = trace
-        request.extensions['timeout'] = {
-            'connect': self.operation.limits.connect, 'read': self.operation.limits.idle,
-            'write': self.operation.limits.idle, 'pool': self.operation.limits.connect,
-        }
-        self._progress('waiting', attempt)
-        try:
-            self.operation.check()
-            response = await self._bounded(self.inner.handle_async_request(request), attempt, connecting=True)
-            attempt.sent = True
-            attempt.connected = True
-            attempt.last_data = time.monotonic()
-            attempt.http_status = response.status_code
-            attempt.transport_phase = 'receiving'
-            self._progress('receiving', attempt)
-            if response.status_code >= 300:
-                category = ('incompatible_request' if response.status_code < 400
-                            else _http_failure(response.status_code))
-                collected = bytearray()
-                try:
-                    async for chunk in response.stream:
-                        collected.extend(chunk)
-                        if len(collected) >= 4096:
-                            break
-                except Exception:
-                    pass
-                attempt.raw_response.extend(collected[:4096])
-                try:
-                    await response.aclose()
-                except Exception:
-                    pass
-                error = attempt.failure(category)
-                self.finalize(attempt, error)
-                raise error
-            stream = _BudgetedStream(response.stream, self, attempt)
-            response.stream = stream
-            response.extensions['popper_attempt'] = attempt
-            return response
-        except BaseException as error:
-            if not attempt.settled:
-                # Budget and protocol failures already name their category. Wrapping them
-                # would hide that category behind a generic transport error.
-                failure = error if isinstance(error, ProtocolError) else attempt.failure(_category(error))
-                try:
-                    self.finalize(attempt, failure)
-                except BaseException as finalized:
-                    failure = finalized
-            else:
-                failure = error
-            category = getattr(failure, 'category', None) or attempt.failure_category
-            if (not unsent_retry and not attempt.sent
-                    and category in {'connection_failure', 'connect_timeout'}):
-                return await self._dispatch(request, body, unsent_retry=True)
-            raise failure
+                attempt.http_status = response.status_code
+                attempt.transport_phase = 'receiving'
+                self._progress('receiving', attempt)
+                if response.status_code >= 300:
+                    if response.status_code in _TRANSIENT_HTTP_STATUSES:
+                        raw_retry_after = response.headers.get('retry-after')
+                        if raw_retry_after is not None:
+                            try:
+                                parsed_ra = float(raw_retry_after.strip())
+                                if parsed_ra >= 0:
+                                    retry_after_seconds = min(self.backoff_max, parsed_ra)
+                            except ValueError:
+                                pass
+                    category = ('incompatible_request' if response.status_code < 400
+                                else _http_failure(response.status_code))
+                    collected = bytearray()
+                    try:
+                        async for chunk in response.stream:
+                            collected.extend(chunk)
+                            if len(collected) >= 4096:
+                                break
+                    except Exception:
+                        pass
+                    attempt.raw_response.extend(collected[:4096])
+                    try:
+                        await response.aclose()
+                    except Exception:
+                        pass
+                    error = attempt.failure(category)
+                    self.finalize(attempt, error)
+                    raise error
+                stream = _BudgetedStream(response.stream, self, attempt)
+                response.stream = stream
+                response.extensions['popper_attempt'] = attempt
+                return response
+            except BaseException as error:
+                if not attempt.settled:
+                    # Budget and protocol failures already name their category. Wrapping them
+                    # would hide that category behind a generic transport error.
+                    failure = error if isinstance(error, ProtocolError) else attempt.failure(_category(error))
+                    try:
+                        self.finalize(attempt, failure)
+                    except BaseException as finalized:
+                        failure = finalized
+                else:
+                    failure = error
+                category = getattr(failure, 'category', None) or attempt.failure_category
+                should_retry, next_pre_output = self._should_retry_transport(attempt, category)
+                if should_retry:
+                    retry_number += 1
+                    pre_output_retry = next_pre_output
+                    delay = (retry_after_seconds if retry_after_seconds is not None
+                             else _backoff_delay(retry_number, base=self.backoff_base,
+                                                 max_delay=self.backoff_max,
+                                                 jitter_ratio=self.backoff_jitter))
+                    self._progress('retrying', attempt)
+                    await _cancellable_sleep(self.operation, delay)
+                    continue
+                raise failure
 
     def finalize(self, attempt, error=None):
         if attempt.settled:
@@ -290,10 +375,17 @@ class BudgetedAsyncTransport(httpx.AsyncBaseTransport):
         budget_error = None
         try:
             if self.request_budget and attempt.request_id:
+                transient_http_rejected = (
+                    attempt.http_status in _TRANSIENT_HTTP_STATUSES
+                    and not attempt.output_started
+                    and attempt.raw_provider_usage_missing
+                    and self.request_budget.unknown_usage_policy == 'reserve'
+                )
                 self.request_budget.settle(
                     attempt.request_id, attempt.usage if not attempt.raw_provider_usage_missing else None,
                     reason=attempt.failure_category or 'missing_provider_usage',
-                    sent=attempt.sent, complete=attempt.stream_completed,
+                    sent=(False if transient_http_rejected else attempt.sent),
+                    complete=attempt.stream_completed,
                     transport_phase=attempt.transport_phase, output_started=attempt.output_started)
         except Exception as caught:
             budget_error = caught
@@ -429,11 +521,15 @@ class BudgetedAsyncOpenAI(AsyncOpenAI):
 
 
 def build_openai_client(*, api_key, base_url, operation, request_budget=None,
-                        inner_transport=None, diagnostics_dir=None, on_progress=None, on_event=None):
+                        inner_transport=None, diagnostics_dir=None, on_progress=None, on_event=None,
+                        backoff_base: float = DEFAULT_BACKOFF_BASE_SECONDS,
+                        backoff_max: float = DEFAULT_BACKOFF_MAX_SECONDS,
+                        backoff_jitter: float = DEFAULT_BACKOFF_JITTER_RATIO):
     """Build the SDK client and its receipt owner; caller awaits client.close()."""
     transport = BudgetedAsyncTransport(
         operation, request_budget, inner=inner_transport, diagnostics_dir=diagnostics_dir,
-        on_progress=on_progress, on_event=on_event, api_key=api_key)
+        on_progress=on_progress, on_event=on_event, api_key=api_key,
+        backoff_base=backoff_base, backoff_max=backoff_max, backoff_jitter=backoff_jitter)
     client = BudgetedAsyncOpenAI(
         api_key=api_key, base_url=base_url, budget_transport=transport,
         http_client=httpx.AsyncClient(transport=transport, follow_redirects=False, trust_env=False),
@@ -441,4 +537,7 @@ def build_openai_client(*, api_key, base_url, operation, request_budget=None,
     return client, transport
 
 
-__all__ = ['AttemptReceipt', 'BudgetedAsyncTransport', 'BudgetedAsyncOpenAI', 'build_openai_client']
+__all__ = [
+    'AttemptReceipt', 'BudgetedAsyncTransport', 'BudgetedAsyncOpenAI', 'build_openai_client',
+    'DEFAULT_BACKOFF_BASE_SECONDS', 'DEFAULT_BACKOFF_MAX_SECONDS', 'DEFAULT_BACKOFF_JITTER_RATIO',
+]

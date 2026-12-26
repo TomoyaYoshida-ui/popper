@@ -19,8 +19,13 @@ from pydantic import BaseModel, ConfigDict
 from ..core import ProtocolError, canonical, digest
 from ..chat import request_output_limits
 from ..request_lifecycle import RequestFailure, RequestLimits
-from .logical_operation import LogicalOperation
-from .pydantic_http import build_openai_client
+from .logical_operation import DEFAULT_MAX_UNSENT_RETRIES, LogicalOperation
+from .pydantic_http import (
+    DEFAULT_BACKOFF_BASE_SECONDS,
+    DEFAULT_BACKOFF_JITTER_RATIO,
+    DEFAULT_BACKOFF_MAX_SECONDS,
+    build_openai_client,
+)
 
 _TOOLS = ('execute_candidate', 'stop_planning', 'revise_hypothesis')
 _TRANSPORT_CATEGORIES = frozenset({
@@ -235,7 +240,11 @@ class PydanticPlannerClient:
     use_repair_feedback = True
 
     def __init__(self, base_url, model, *, api_key=None, request_budget=None,
-                 diagnostics_dir=None, request_limits=None, inner_transport=None):
+                 diagnostics_dir=None, request_limits=None, inner_transport=None,
+                 max_transport_retries: int = DEFAULT_MAX_UNSENT_RETRIES,
+                 backoff_base: float = DEFAULT_BACKOFF_BASE_SECONDS,
+                 backoff_max: float = DEFAULT_BACKOFF_MAX_SECONDS,
+                 backoff_jitter: float = DEFAULT_BACKOFF_JITTER_RATIO):
         self.base_url = _endpoint(base_url)
         self.model = model
         self.api_key = api_key if api_key is not None else os.environ.get('POPPER_API_KEY')
@@ -245,6 +254,10 @@ class PydanticPlannerClient:
         self.diagnostics_dir = diagnostics_dir
         self.request_limits = request_limits or RequestLimits()
         self.inner_transport = inner_transport
+        self.max_transport_retries = max_transport_retries
+        self.backoff_base = backoff_base
+        self.backoff_max = backoff_max
+        self.backoff_jitter = backoff_jitter
 
     def decide(self, context, *, validate_action, on_event=None, logical_request_id=None,
                cancel_event=None, on_progress=None):
@@ -303,13 +316,17 @@ class PydanticPlannerClient:
                 else {}
             )
         runtime_tools = set(_V3_TOOLS) if (is_v3 and not is_custom_parser) else set(_TOOLS)
-        operation = LogicalOperation(logical_request_id, max_attempts=2, limits=self.request_limits,
+        operation = LogicalOperation(logical_request_id, max_attempts=2,
+                                     max_unsent_retries=self.max_transport_retries,
+                                     limits=self.request_limits,
                                      cancel_event=cancel_event)
         client, transport = build_openai_client(
             api_key=self.api_key, base_url=self.base_url, operation=operation,
             request_budget=self.request_budget, inner_transport=self.inner_transport,
             diagnostics_dir=self.diagnostics_dir,
-            on_progress=on_progress, on_event=None)
+            on_progress=on_progress, on_event=None,
+            backoff_base=self.backoff_base, backoff_max=self.backoff_max,
+            backoff_jitter=self.backoff_jitter)
         state = {'error': None, 'payload': None, 'seen': set(), 'pending': []}
         pending_lock = threading.Lock()
 

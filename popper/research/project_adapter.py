@@ -25,7 +25,7 @@ from ..core import (
 from ..domains.protocol import ALIGNED_PREDICTION
 from .diagnostics import assert_dev_path_safe, extract_dev_split_policy, partition_dev_rows
 from .evaluation_service import _validate_dev_folds_response, scoring_code_hash
-from .revisions import changed_statement_lines
+from .revisions import changed_statement_lines, resolve_code_edit_replacement
 from .runtime_facade import OPEN_PLANNING_PROTOCOL, REGISTERED_PLANNING_PROTOCOLS
 
 
@@ -1022,7 +1022,6 @@ class OpenRegisteredProjectAdapter(RegisteredProjectAdapter):
 
         for edit in code_edits:
             raw_path = edit.path if hasattr(edit, 'path') else edit.get('path')
-            replacement = edit.replacement if hasattr(edit, 'replacement') else edit.get('replacement')
             orig_sha = edit.original_sha256 if hasattr(edit, 'original_sha256') else edit.get('original_sha256')
             norm = portable_path(raw_path)
             if norm is None or not norm.endswith('.py'):
@@ -1034,16 +1033,6 @@ class OpenRegisteredProjectAdapter(RegisteredProjectAdapter):
                 err.details = [{'path': 'action.code_edits', 'rule': 'duplicate_code_path'}]
                 raise err
             seen_paths.add(norm)
-            if not isinstance(replacement, str) or not replacement.strip():
-                err = ProtocolError(f"CodeEdit replacement cannot be empty: {norm!r}")
-                err.details = [{'path': 'action.code_edits', 'rule': 'empty_code_change'}]
-                raise err
-            try:
-                compile(replacement, norm, 'exec')
-            except SyntaxError as exc:
-                err = ProtocolError(f"CodeEdit Python syntax error: {norm}:{exc.lineno}")
-                err.details = [{'path': 'action.code_edits', 'rule': 'python_syntax_error'}]
-                raise err from None
 
             if norm in parent_files:
                 if norm not in allowed_set:
@@ -1055,6 +1044,7 @@ class OpenRegisteredProjectAdapter(RegisteredProjectAdapter):
                     err.details = [{'path': 'action.code_edits', 'rule': 'original_sha256_mismatch'}]
                     raise err
                 before_parent = parent_files[norm]['content']
+                parent_content = before_parent
             else:
                 if not policy['allow_new_files']:
                     err = ProtocolError(f"New code file {norm!r} is disallowed by synthesis_policy")
@@ -1070,6 +1060,19 @@ class OpenRegisteredProjectAdapter(RegisteredProjectAdapter):
                     err.details = [{'path': 'action.code_edits', 'rule': 'new_file_sha256_must_be_null'}]
                     raise err
                 before_parent = ''
+                parent_content = None
+
+            replacement = resolve_code_edit_replacement(
+                edit,
+                parent_content=parent_content,
+                path=norm,
+            )
+            try:
+                compile(replacement, norm, 'exec')
+            except SyntaxError as exc:
+                err = ProtocolError(f"CodeEdit Python syntax error: {norm}:{exc.lineno}")
+                err.details = [{'path': 'action.code_edits', 'rule': 'python_syntax_error'}]
+                raise err from None
 
             total_bytes += len(replacement.encode('utf-8'))
             if changed_statement_lines(before_parent, replacement):

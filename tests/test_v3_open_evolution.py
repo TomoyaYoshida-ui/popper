@@ -1005,7 +1005,9 @@ def test_v3_failed_evolution_consumes_budget_and_emits_failure_diag(tmp_path):
 
     controller = ResearchController(run_dir)
     try:
-        runtime = controller.planning_runtime(session_id="fail-budget", max_experiments=2)
+        runtime = controller.planning_runtime(
+            session_id="fail-budget", max_experiments=2, max_engineering_retries=0
+        )
         h1 = info["hid_v1"]
         step0 = runtime.apply_proposal(
             {
@@ -1213,5 +1215,308 @@ def test_v3_crlf_replacement_normalizes_newlines_and_matches_trace_line_numbers(
         assert _dev_select_s9_mae(controller, h2) < 0.5
     finally:
         controller.close()
+
+
+# ---------------------------------------------------------------------------
+# M7.5 search_replace CodeEditProposal & RevisionStore unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_code_edit_proposal_schema_search_replace_and_backward_compat():
+    from popper.research.runtime_protocol import (
+        CodeEditProposal,
+        SearchReplaceEdit,
+        parse_action,
+    )
+
+    # 1. search_replace payload parses cleanly (including empty new_text deletion)
+    sr_action = parse_action(
+        {
+            "kind": "evolve_hypothesis",
+            "parent_hypothesis_id": "H-parent",
+            "mechanism": "Add quadratic term via search_replace",
+            "applicability": "dev:slice:s9",
+            "predictions": ["MAE drops"],
+            "code_edits": [
+                {
+                    "path": "model.py",
+                    "edits": [
+                        {"old_text": "return 1.0 * x", "new_text": "return 1.0 * x + 4.0 * (x ** 2)"},
+                        {"old_text": "# BUG: linear_partial omits shifted quadratic term x^2\n", "new_text": ""},
+                    ],
+                }
+            ],
+            "rationale": "Targeted patch avoids whole-file JSON escaping issues.",
+            "evidence_refs": ["OBS-1"],
+            "diagnostic_refs": ["DIAG-1"],
+        },
+        allow_evolve=True,
+    )
+    assert len(sr_action.code_edits) == 1
+    assert sr_action.code_edits[0].replacement is None
+    assert sr_action.code_edits[0].edits == [
+        SearchReplaceEdit(old_text="return 1.0 * x", new_text="return 1.0 * x + 4.0 * (x ** 2)"),
+        SearchReplaceEdit(old_text="# BUG: linear_partial omits shifted quadratic term x^2\n", new_text=""),
+    ]
+
+    # 2. Backward-compatible whole-file replacement still parses cleanly
+    wf_action = parse_action(
+        {
+            "kind": "evolve_hypothesis",
+            "parent_hypothesis_id": "H-parent",
+            "mechanism": "Full file replacement",
+            "applicability": "dev:slice:s9",
+            "predictions": ["MAE drops"],
+            "code_edits": [{"path": "model.py", "replacement": BASE_MODEL_SOURCE}],
+            "rationale": "Legacy whole-file replacement.",
+            "evidence_refs": ["OBS-1"],
+        },
+        allow_evolve=True,
+    )
+    assert wf_action.code_edits[0].edits is None
+    assert wf_action.code_edits[0].replacement == BASE_MODEL_SOURCE
+
+    # 3. Providing both edits and replacement is rejected
+    with pytest.raises(ProtocolError):
+        parse_action(
+            {
+                "kind": "evolve_hypothesis",
+                "parent_hypothesis_id": "H-parent",
+                "mechanism": "Ambiguous",
+                "applicability": "dev:slice:s9",
+                "predictions": ["MAE drops"],
+                "code_edits": [
+                    {
+                        "path": "model.py",
+                        "replacement": BASE_MODEL_SOURCE,
+                        "edits": [{"old_text": "return 1.0 * x", "new_text": "return 2.0 * x"}],
+                    }
+                ],
+                "rationale": "Both modes supplied.",
+                "evidence_refs": ["OBS-1"],
+            },
+            allow_evolve=True,
+        )
+
+    # 4. Providing neither edits nor replacement is rejected
+    with pytest.raises(ProtocolError):
+        parse_action(
+            {
+                "kind": "evolve_hypothesis",
+                "parent_hypothesis_id": "H-parent",
+                "mechanism": "Empty",
+                "applicability": "dev:slice:s9",
+                "predictions": ["MAE drops"],
+                "code_edits": [{"path": "model.py"}],
+                "rationale": "Neither mode supplied.",
+                "evidence_refs": ["OBS-1"],
+            },
+            allow_evolve=True,
+        )
+
+    # 5. Empty edits list or blank old_text is rejected
+    with pytest.raises(ProtocolError):
+        parse_action(
+            {
+                "kind": "evolve_hypothesis",
+                "parent_hypothesis_id": "H-parent",
+                "mechanism": "Empty list",
+                "applicability": "dev:slice:s9",
+                "predictions": ["MAE drops"],
+                "code_edits": [{"path": "model.py", "edits": []}],
+                "rationale": "Empty edits.",
+                "evidence_refs": ["OBS-1"],
+            },
+            allow_evolve=True,
+        )
+
+    assert isinstance(CodeEditProposal(path="model.py", edits=[SearchReplaceEdit(old_text="x", new_text="y")]), CodeEditProposal)
+
+
+def test_revisions_search_replace_crlf_equivalence_and_errors(tmp_path):
+    from popper.research.revisions import (
+        CodeEdit,
+        RevisionStore,
+        apply_search_replace,
+        resolve_code_edit_replacement,
+    )
+
+    # 1. CRLF normalization in both source and hunks
+    crlf_src = BASE_MODEL_SOURCE.replace("\n", "\r\n")
+    patched = apply_search_replace(
+        crlf_src,
+        [
+            {
+                "old_text": "    # BUG: linear_partial omits shifted quadratic term x^2\r\n    return 1.0 * x",
+                "new_text": "    # Fixed\r\n    return 1.0 * x + 4.0 * (x ** 2)",
+            }
+        ],
+        path="model.py",
+    )
+    expected = BASE_MODEL_SOURCE.replace(
+        "    # BUG: linear_partial omits shifted quadratic term x^2\n    return 1.0 * x",
+        "    # Fixed\n    return 1.0 * x + 4.0 * (x ** 2)",
+    )
+    assert patched == expected
+    assert "\r" not in patched
+
+    # 2. Missing old_text raises clear ProtocolError with search_replace_not_found
+    with pytest.raises(ProtocolError) as missing_err:
+        apply_search_replace(
+            BASE_MODEL_SOURCE,
+            [{"old_text": "def nonexistent_helper():\n    pass", "new_text": "pass"}],
+            path="model.py",
+        )
+    assert "not found" in str(missing_err.value)
+    assert getattr(missing_err.value, "details", None) == [
+        {"path": "action.code_edits", "rule": "search_replace_not_found"}
+    ]
+
+    # 3. Ambiguous old_text raises clear ProtocolError with search_replace_ambiguous
+    with pytest.raises(ProtocolError) as ambig_err:
+        apply_search_replace(
+            "a = 1\nb = 1\nc = 1\n",
+            [{"old_text": "= 1", "new_text": "= 2"}],
+            path="model.py",
+        )
+    assert "ambiguous" in str(ambig_err.value)
+    assert "3 locations" in str(ambig_err.value)
+    assert getattr(ambig_err.value, "details", None) == [
+        {"path": "action.code_edits", "rule": "search_replace_ambiguous"}
+    ]
+
+    # 4. Missing parent for search_replace raises search_replace_missing_parent
+    with pytest.raises(ProtocolError) as no_parent_err:
+        resolve_code_edit_replacement(
+            {"path": "new_file.py", "edits": [{"old_text": "x", "new_text": "y"}]},
+            parent_content=None,
+        )
+    assert getattr(no_parent_err.value, "details", None) == [
+        {"path": "action.code_edits", "rule": "search_replace_missing_parent"}
+    ]
+
+    # 5. RevisionStore.create produces IDENTICAL revision_id for search_replace vs whole-file replacement
+    project = tmp_path / "project"
+    _build_v3_vector_project(project, budget=2)
+    initialize(project)
+    orig_sha = file_hash(project / "model.py")
+
+    store_sr = RevisionStore(tmp_path / "rev_sr")
+    store_wf = RevisionStore(tmp_path / "rev_wf")
+    sr_edit = CodeEdit.from_search_replace(
+        "model.py",
+        [
+            {
+                "old_text": "    # BUG: linear_partial omits shifted quadratic term x^2\r\n    return 1.0 * x",
+                "new_text": "    # Fixed\r\n    return 1.0 * x + 4.0 * (x ** 2)",
+            }
+        ],
+        original_sha256=orig_sha,
+    )
+    wf_edit = CodeEdit("model.py", expected, original_sha256=orig_sha)
+
+    m_sr = store_sr.create(project, "H-test", "D-test", [sr_edit], actor="tester", require_substantive_change=True)
+    m_wf = store_wf.create(project, "H-test", "D-test", [wf_edit], actor="tester", require_substantive_change=True)
+    assert m_sr["revision_id"] == m_wf["revision_id"]
+    assert m_sr["files"] == m_wf["files"]
+    assert m_sr["diff"] == m_wf["diff"]
+    assert store_sr.verify(m_sr["revision_id"])["revision_id"] == m_sr["revision_id"]
+
+    # 6. original_sha256 mismatch is still enforced for search_replace
+    bad_sha_edit = CodeEdit.from_search_replace(
+        "model.py",
+        [{"old_text": "return 1.0 * x", "new_text": "return 2.0 * x"}],
+        original_sha256="0" * 64,
+    )
+    with pytest.raises(ProtocolError, match="SHA-256"):
+        store_sr.create(project, "H-test", "D-test", [bad_sha_edit], actor="tester")
+
+    # 7. Syntax error produced by search_replace is rejected
+    bad_syntax_edit = CodeEdit.from_search_replace(
+        "model.py",
+        [{"old_text": "return 1.0 * x", "new_text": "return (1.0 * x"}],
+        original_sha256=orig_sha,
+    )
+    with pytest.raises(ProtocolError, match="语法错误"):
+        store_sr.create(project, "H-test", "D-test", [bad_syntax_edit], actor="tester")
+
+
+def test_project_adapter_validate_evolution_proposal_search_replace(tmp_path):
+    from popper.research.runtime_protocol import parse_action
+
+    project = tmp_path / "project"
+    run_dir = tmp_path / "research"
+    info = _build_v3_vector_project(project, budget=2)
+    initialize(project)
+    ResearchController.initialize(project, run_dir, budget_cap=6)
+    controller = ResearchController(run_dir)
+    try:
+        adapter = project_adapter_for(controller)
+        orig_sha = file_hash(project / "model.py")
+        parent_files = {"model.py": {"sha256": orig_sha, "content": BASE_MODEL_SOURCE}}
+        parent_cfg = {"mode": "linear_partial"}
+
+        # Valid search_replace passes validate_evolution_proposal
+        valid_proposal = parse_action(
+            {
+                "kind": "evolve_hypothesis",
+                "parent_hypothesis_id": info["hid_v1"],
+                "mechanism": "Add quadratic term",
+                "applicability": "dev:slice:s9",
+                "predictions": ["MAE drops"],
+                "code_edits": [
+                    {
+                        "path": "model.py",
+                        "edits": [
+                            {
+                                "old_text": "    return 1.0 * x",
+                                "new_text": "    return 1.0 * x + 4.0 * (x ** 2)",
+                            }
+                        ],
+                        "original_sha256": orig_sha,
+                    }
+                ],
+                "rationale": "Fix missing quadratic term",
+                "evidence_refs": ["OBS-1"],
+                "diagnostic_refs": ["DIAG-1"],
+            },
+            allow_evolve=True,
+        )
+        validated = adapter.validate_evolution_proposal(
+            valid_proposal, parent_files=parent_files, parent_config=parent_cfg
+        )
+        assert validated["merged_config"] == parent_cfg
+        assert validated["added_files"] == 0
+        assert validated["total_patch_bytes"] > 0
+
+        # Missing old_text returns search_replace_not_found
+        missing_proposal = parse_action(
+            {
+                "kind": "evolve_hypothesis",
+                "parent_hypothesis_id": info["hid_v1"],
+                "mechanism": "Bad hunk",
+                "applicability": "dev:slice:s9",
+                "predictions": ["MAE drops"],
+                "code_edits": [
+                    {
+                        "path": "model.py",
+                        "edits": [{"old_text": "not_in_file()", "new_text": "pass"}],
+                    }
+                ],
+                "rationale": "Missing target",
+                "evidence_refs": ["OBS-1"],
+            },
+            allow_evolve=True,
+        )
+        with pytest.raises(ProtocolError) as err:
+            adapter.validate_evolution_proposal(
+                missing_proposal, parent_files=parent_files, parent_config=parent_cfg
+            )
+        assert getattr(err.value, "details", None) == [
+            {"path": "action.code_edits", "rule": "search_replace_not_found"}
+        ]
+    finally:
+        controller.close()
+
 
 

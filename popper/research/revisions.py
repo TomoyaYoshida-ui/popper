@@ -69,11 +69,109 @@ def source_control_provenance(project, source_files):
         return {"kind": "unversioned"}
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _extract_edit_hunk(item, index: int, path: str) -> tuple[str, str]:
+    if isinstance(item, dict):
+        old_text = item.get("old_text")
+        new_text = item.get("new_text")
+    else:
+        old_text = getattr(item, "old_text", None)
+        new_text = getattr(item, "new_text", None)
+    if not isinstance(old_text, str) or not old_text.strip():
+        err = ProtocolError(
+            f"search_replace edit[{index}] for {path!r} failed: old_text must be a non-blank string."
+        )
+        err.details = [{"path": "action.code_edits", "rule": "search_replace_empty_old_text"}]
+        raise err
+    if not isinstance(new_text, str):
+        err = ProtocolError(
+            f"search_replace edit[{index}] for {path!r} failed: new_text must be a string."
+        )
+        err.details = [{"path": "action.code_edits", "rule": "search_replace_invalid_new_text"}]
+        raise err
+    return _normalize_newlines(old_text), _normalize_newlines(new_text)
+
+
+def apply_search_replace(source: str, edits, *, path: str = "<unknown>") -> str:
+    """Apply ordered search-and-replace hunks deterministically with CRLF->LF normalization.
+
+    Each hunk must match exactly once in the current text; missing or ambiguous
+    matches raise a ProtocolError with actionable diagnostics and machine-readable details.
+    """
+    if not isinstance(source, str):
+        err = ProtocolError(f"search_replace source for {path!r} must be a string.")
+        err.details = [{"path": "action.code_edits", "rule": "search_replace_missing_parent"}]
+        raise err
+    if not isinstance(edits, (list, tuple)) or not edits:
+        err = ProtocolError(f"search_replace for {path!r} requires at least one edit hunk.")
+        err.details = [{"path": "action.code_edits", "rule": "empty_code_change"}]
+        raise err
+    current = _normalize_newlines(source)
+    for index, hunk in enumerate(edits):
+        old_text, new_text = _extract_edit_hunk(hunk, index, path)
+        count = current.count(old_text)
+        if count == 0:
+            preview = old_text.splitlines()[0][:80]
+            err = ProtocolError(
+                f"search_replace edit[{index}] for {path!r} failed: old_text not found "
+                f"(starts with {preview!r}). Copy exact lines and indentation from the parent file."
+            )
+            err.details = [{"path": "action.code_edits", "rule": "search_replace_not_found"}]
+            raise err
+        if count > 1:
+            preview = old_text.splitlines()[0][:80]
+            err = ProtocolError(
+                f"search_replace edit[{index}] for {path!r} is ambiguous: old_text matched "
+                f"{count} locations (starts with {preview!r}). Include more surrounding lines "
+                f"in old_text so it matches uniquely."
+            )
+            err.details = [{"path": "action.code_edits", "rule": "search_replace_ambiguous"}]
+            raise err
+        current = current.replace(old_text, new_text, 1)
+    return current
+
+
+def resolve_code_edit_replacement(edit, parent_content: str | None = None, *, path: str | None = None) -> str:
+    """Resolve a CodeEditProposal, CodeEdit, or dict into LF-normalized replacement source."""
+    if isinstance(edit, dict):
+        raw_path = path if path is not None else edit.get("path", "<unknown>")
+        replacement = edit.get("replacement")
+        hunks = edit.get("edits")
+    else:
+        raw_path = path if path is not None else getattr(edit, "path", "<unknown>")
+        replacement = getattr(edit, "replacement", None)
+        hunks = getattr(edit, "edits", None)
+    if replacement is not None and hunks is not None:
+        err = ProtocolError(
+            f"CodeEdit for {raw_path!r} cannot specify both 'edits' and 'replacement'."
+        )
+        err.details = [{"path": "action.code_edits", "rule": "ambiguous_edit_mode"}]
+        raise err
+    if hunks is not None:
+        if parent_content is None:
+            err = ProtocolError(
+                f"search_replace edits for {raw_path!r} require an existing parent file; "
+                f"use 'replacement' when creating a new file."
+            )
+            err.details = [{"path": "action.code_edits", "rule": "search_replace_missing_parent"}]
+            raise err
+        return apply_search_replace(parent_content, hunks, path=str(raw_path))
+    if not isinstance(replacement, str) or not replacement.strip():
+        err = ProtocolError(f"CodeEdit replacement cannot be empty: {raw_path!r}")
+        err.details = [{"path": "action.code_edits", "rule": "empty_code_change"}]
+        raise err
+    return _normalize_newlines(replacement)
+
+
 @dataclass(frozen=True)
 class CodeEdit:
     path: str
-    replacement: str
+    replacement: str | None = None
     original_sha256: str | None = None
+    edits: tuple[dict[str, str], ...] | None = None
 
     def __post_init__(self):
         normalized = portable_path(self.path)
@@ -82,12 +180,28 @@ class CodeEdit:
         # 存归一后的形式：两侧对同一份提案必须算出同一个 revision_id，且后续
         # `code_dir / edit.path` 拼的也必须是已经判定过的那个形式。
         object.__setattr__(self, "path", normalized)
+        has_replacement = self.replacement is not None
+        has_edits = self.edits is not None
+        if has_replacement and has_edits:
+            raise ProtocolError("CodeEdit 不能同时提供 replacement 与 edits")
+        if has_edits:
+            if not isinstance(self.edits, (list, tuple)) or not self.edits:
+                raise ProtocolError("CodeEdit edits 不能为空")
+            normalized_hunks = tuple(
+                {"old_text": old_t, "new_text": new_t}
+                for old_t, new_t in (
+                    _extract_edit_hunk(item, idx, normalized)
+                    for idx, item in enumerate(self.edits)
+                )
+            )
+            object.__setattr__(self, "edits", normalized_hunks)
+            return
         if not isinstance(self.replacement, str) or not self.replacement.strip():
             raise ProtocolError("CodeEdit replacement 不能为空")
         object.__setattr__(
             self,
             "replacement",
-            self.replacement.replace("\r\n", "\n").replace("\r", "\n"),
+            _normalize_newlines(self.replacement),
         )
         if len(self.replacement.encode("utf-8")) > 300_000:
             raise ProtocolError("单个 CodeEdit 不能超过 300KB")
@@ -95,6 +209,21 @@ class CodeEdit:
             compile(self.replacement, self.path, "exec")
         except SyntaxError as error:
             raise ProtocolError(f"CodeEdit Python 语法错误: {self.path}:{error.lineno}") from None
+
+    @classmethod
+    def from_search_replace(
+        cls,
+        path: str,
+        edits,
+        original_sha256: str | None = None,
+    ) -> "CodeEdit":
+        return cls(path=path, replacement=None, original_sha256=original_sha256, edits=tuple(edits))
+
+    def resolve(self, parent_content: str | None = None) -> "CodeEdit":
+        if self.edits is None:
+            return self
+        resolved = resolve_code_edit_replacement(self, parent_content, path=self.path)
+        return CodeEdit(self.path, resolved, self.original_sha256)
 
 
 class RevisionStore:
@@ -151,14 +280,25 @@ class RevisionStore:
                                               "sha256": file_hash(source),
                                               "content": source.read_text(encoding="utf-8")}
             additions = set()
+            resolved_edits = []
             for edit in edits:
                 if edit.path in source_files:
                     if edit.original_sha256 != source_files[edit.path]["sha256"]:
                         raise ProtocolError("CodeEdit 原文件 SHA-256 不匹配")
+                    resolved_edits.append(edit.resolve(source_files[edit.path]["content"]))
                 elif edit.original_sha256 is not None:
                     raise ProtocolError("新增文件的 original_sha256 必须为 null")
                 else:
+                    if edit.edits is not None:
+                        err = ProtocolError(
+                            f"search_replace edits for {edit.path!r} require an existing parent file; "
+                            f"use 'replacement' when creating a new file."
+                        )
+                        err.details = [{"path": "action.code_edits", "rule": "search_replace_missing_parent"}]
+                        raise err
                     additions.add(edit.path)
+                    resolved_edits.append(edit)
+            edits = tuple(resolved_edits)
             edit_payload = [{"path": edit.path,
                              "original_sha256": edit.original_sha256,
                              "replacement_sha256": digest(edit.replacement)} for edit in edits]
