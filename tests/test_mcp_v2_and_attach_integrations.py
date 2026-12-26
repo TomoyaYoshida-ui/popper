@@ -250,7 +250,7 @@ def test_mcp_v2_protocol_resources_and_mixed_stdio_framing(tmp_path):
 
     tools_resp = _rpc(server, 3, "tools/list")
     tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-    assert len(tool_names) == 8
+    assert len(tool_names) == 10
     assert set(tool_names) == {
         "popper_study_status",
         "popper_context_preview",
@@ -260,6 +260,8 @@ def test_mcp_v2_protocol_resources_and_mixed_stdio_framing(tmp_path):
         "popper_compile_proof",
         "popper_verify_proof",
         "popper_memory_note",
+        "popper_literature_gaps",
+        "popper_propose_charter",
     }
 
     res_list = _rpc(server, 4, "resources/list")["result"]["resources"]

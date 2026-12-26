@@ -326,6 +326,37 @@ _V2_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "popper_literature_gaps",
+        "description": "Read-only query of a literature_graph.sqlite inside allowed_roots for verified contradictions and knowledge gaps.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "index_path": {"type": "string"},
+                "topic": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                "verified_only": {"type": "boolean"},
+            },
+            "required": ["index_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "popper_propose_charter",
+        "description": "Formulate and validate a grounded ResearchCharter (status='proposed_unregistered', execution_ready=False) plus pre-registration draft from a literature_graph.sqlite inside allowed_roots.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "index_path": {"type": "string"},
+                "topic": {"type": "string"},
+                "max_gaps": {"type": "integer", "minimum": 1, "maximum": 10},
+                "evaluator_id": {"type": "string"},
+                "threshold": {"type": "number", "minimum": 0},
+            },
+            "required": ["index_path"],
+            "additionalProperties": False,
+        },
+    },
 ]
 _V2_REGISTERED_TOOL_NAMES = frozenset(tool["name"] for tool in _V2_TOOL_DEFINITIONS)
 
@@ -1055,6 +1086,25 @@ class MCPServer(_BasePopperMCPServer):
             raise ProtocolError("缺少 project_dir 参数（且未配置 --project 默认值）")
         return self._resolve_inside_roots(target, must_exist=True, expect_dir=True)
 
+    def _resolve_literature_index(self, raw_index_path: Any) -> Path:
+        resolved = self._resolve_inside_roots(
+            raw_index_path,
+            must_exist=True,
+            expect_dir=False,
+            allow_sqlite=True,
+        )
+        folded = resolved.name.casefold()
+        if (
+            folded.startswith("research.sqlite")
+            or folded.startswith("holdout.sqlite")
+            or folded.startswith("model-calls.sqlite")
+            or folded.startswith("knowledge.sqlite")
+        ):
+            raise ProtocolError(f"禁止将受保护的研究/保留集数据库作为文献图谱索引读取: {resolved.name}")
+        if not (folded.endswith(".sqlite") or folded.endswith(".sqlite3") or folded.endswith(".db")):
+            raise ProtocolError(f"文献图谱索引必须是 .sqlite/.sqlite3/.db 文件: {resolved.name}")
+        return resolved
+
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "popper_study_status":
             if set(args) - {"run_dir"}:
@@ -1242,6 +1292,77 @@ class MCPServer(_BasePopperMCPServer):
                 "kind": kind,
                 "run_dir": str(run_path),
             }
+
+        if name == "popper_literature_gaps":
+            allowed_keys = {"index_path", "topic", "limit", "verified_only"}
+            if "index_path" not in args or set(args) - allowed_keys:
+                raise ProtocolError("popper_literature_gaps 参数不合法")
+            index_path = self._resolve_literature_index(args["index_path"])
+            topic = args.get("topic")
+            if topic is not None and not isinstance(topic, str):
+                raise ProtocolError("topic 必须是字符串")
+            limit = args.get("limit", 10)
+            if type(limit) is not int or not 1 <= limit <= 50:
+                raise ProtocolError("limit 必须是 1..50 的整数")
+            verified_only = args.get("verified_only", True)
+            if type(verified_only) is not bool:
+                raise ProtocolError("verified_only 必须是布尔值")
+            from .literature import LiteratureGraphStore
+
+            with LiteratureGraphStore(index_path, readonly=True) as lit_store:
+                gaps = lit_store.find_knowledge_gaps(limit=limit, topic=topic)
+                contradictions = lit_store.find_contradictions(
+                    topic=topic, verified_only=verified_only
+                )
+                return {
+                    "index_path": str(index_path),
+                    "stats": lit_store.stats(),
+                    "contradictions": contradictions,
+                    "gaps": [g.to_dict() for g in gaps],
+                }
+
+        if name == "popper_propose_charter":
+            allowed_keys = {"index_path", "topic", "max_gaps", "evaluator_id", "threshold"}
+            if "index_path" not in args or set(args) - allowed_keys:
+                raise ProtocolError("popper_propose_charter 参数不合法")
+            index_path = self._resolve_literature_index(args["index_path"])
+            topic = args.get("topic")
+            if topic is not None and not isinstance(topic, str):
+                raise ProtocolError("topic 必须是字符串")
+            max_gaps = args.get("max_gaps", 3)
+            if type(max_gaps) is not int or not 1 <= max_gaps <= 10:
+                raise ProtocolError("max_gaps 必须是 1..10 的整数")
+            evaluator_id = args.get("evaluator_id", "mae-v1")
+            if not isinstance(evaluator_id, str) or not evaluator_id.strip():
+                raise ProtocolError("evaluator_id 必须是非空字符串")
+            threshold = args.get("threshold", 0.05)
+            if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or threshold < 0:
+                raise ProtocolError("threshold 必须是非负数值")
+            from .literature import LiteratureGraphStore
+            from .research.charter import (
+                CharterFormulator,
+                compile_charter_to_preregistration_draft,
+                validate_charter,
+            )
+
+            with LiteratureGraphStore(index_path, readonly=True) as lit_store:
+                formulator = CharterFormulator(
+                    evaluator_id=evaluator_id,
+                    threshold=float(threshold),
+                )
+                charter = formulator.propose(lit_store, topic=topic, max_gaps=max_gaps)
+                validation = validate_charter(charter, lit_store)
+                if not validation.ok:
+                    raise ProtocolError(
+                        "Proposed charter failed validation: "
+                        + "; ".join(f"{i.code}({i.path})" for i in validation.issues)
+                    )
+                draft = compile_charter_to_preregistration_draft(charter, lit_store)
+                return {
+                    "charter": charter.to_dict(),
+                    "validation": validation.to_dict(),
+                    "preregistration_draft": draft,
+                }
 
         raise ProtocolError(f"未注册的 MCP 工具: {name}")
 

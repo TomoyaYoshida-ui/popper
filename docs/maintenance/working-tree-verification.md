@@ -241,6 +241,27 @@
    - 6 文件收口回归套件（`test_proof_bundle_v2_and_http` / `test_living_claim_compiler` / `test_challenger_m6_probes` / `test_proof_bundle` / `test_action_space_repair` / `test_m75_discovery_unlock`）：**63 passed**（200.36s）。
    - Tier-1 离线对抗套件（`evaluation/run_tier1_adversarial_suite.py`）：**32/32 PASS**（`ok: true`，`confirmation_leaks=0`，`unresolved_tokens=0`，`v1_v2_ok=True`，`tamper_caught=7/7`）。
 
+---
+
+## 2026-12-27：M8 自主文献引证/矛盾图谱、可证伪选题宪章编译器与 CLI/MCP v2 验收
+
+**实现范围**（分支 `autopilot`，基于 `8349f9e`；`scientific_authority.py` / `scientific_execution.py` / `research.sqlite` schema 全程零改动）：
+
+- **M8-1 证据锚定文献引证与矛盾图谱**（`popper/literature/`：`__init__.py`、`schema.py`、`span_grounding.py`、`graph_store.py`、`ingestor.py`、`tests/test_m8_literature_graph.py`）：
+  - 可重建 stdlib SQLite 侧车图谱（`popper.literature-graph/v1`，支持 `?mode=ro` 只读查询，与 `research.sqlite` 哈希链零耦合），提供多跳引证遍历、已验证矛盾检索与知识空白发现接口。
+  - 密码学逐字 `FT-*` 片段锚定（`verify_span_grounding` 计算确定性 `char_start`/`char_end`/`span_sha256`），严格隔离伪造引文、SHA-256 篡改、越界偏移及 `abstract_only` 冒充全文行为。
+- **M8-2 文献驱动自主选题与研究宪章编译器**（`popper/research/charter.py`、`tests/test_m8_charter_formulation.py`）：
+  - 类型化 `ResearchCharter`（`popper.research-charter/v1`，硬锁定 `status="proposed_unregistered"`、`execution_ready=False`）。
+  - 确定性离线 + 可选结构化 LLM 回调 `CharterFormulator`，强制通过 `validate_charter` 认识论硬门禁（校验文献片段/声明/矛盾锚定、`prediction.py` 契约规则、区分基线与阴性对照计划），并提供只读 `compile_charter_to_preregistration_draft`（不写 `ResearchStore`、不触碰 holdout）。
+- **M8-3 CLI 与 MCP v2 扩展面**（`popper/cli.py`、`popper/mcp_server.py`、`tests/test_m8_e2e_and_mcp.py`、`tests/test_mcp_v2_and_attach_integrations.py`）：
+  - 新增 CLI 子命令：`popper research literature index|gaps|traverse` 与 `popper research charter propose|verify`（验真失败返回非零退出码）。
+  - 新增 MCP v2 只读/提案工具 `popper_literature_gaps` 与 `popper_propose_charter`（v2 工具总数 10 个，legacy 模式完全保留），严格执行 `allowed_roots` 边界、符号链接/重解析点拒绝、holdout 与受保护 SQLite 黑名单及 `?mode=ro` 只读约束。
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| 8 文件 M8 + MCP + Proof Bundle v2 + M7.5 回归套件（`test_m8_literature_graph` / `test_m8_charter_formulation` / `test_m8_e2e_and_mcp` / `test_mcp_v2_and_attach_integrations` / `test_mcp_and_attach` / `test_runtime_protocol` / `test_proof_bundle_v2_and_http` / `test_m75_discovery_unlock`） | **91 passed**（**0 failed**，204.22s）。 |
+
+
 
 
 

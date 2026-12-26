@@ -249,6 +249,40 @@ def main(argv=None):
     bundle_verify.add_argument("--public-key", type=Path, default=None,
                                help="可选 Ed25519 公钥 PEM 文件")
     bundle_verify.add_argument("--require-signature", action="store_true")
+    literature = research_commands.add_parser(
+        "literature", help="M8 证据锚定文献引用与矛盾图谱（只读/可重建索引）")
+    literature_commands = literature.add_subparsers(dest="literature_command", required=True)
+    lit_index = literature_commands.add_parser(
+        "index", help="导入结构化语料包或 Scoop 目录并构建文献图谱索引")
+    lit_index.add_argument("--corpus", type=Path, required=True, help="语料 JSON 文件或目录 / Scoop 目录")
+    lit_index.add_argument("--index", type=Path, required=True, help="文献图谱 SQLite 索引路径")
+    lit_index.add_argument("--rebuild", action="store_true", help="清空旧索引并全量重建")
+    lit_gaps = literature_commands.add_parser(
+        "gaps", help="查询已验证矛盾与知识空白")
+    lit_gaps.add_argument("--index", type=Path, required=True, help="文献图谱 SQLite 索引路径")
+    lit_gaps.add_argument("--topic", default=None, help="可选主题过滤词")
+    lit_gaps.add_argument("--limit", type=int, default=10, help="返回空白条目上限")
+    lit_traverse = literature_commands.add_parser(
+        "traverse", help="从指定论文多跳遍历引用关系图")
+    lit_traverse.add_argument("--index", type=Path, required=True, help="文献图谱 SQLite 索引路径")
+    lit_traverse.add_argument("--paper", required=True, help="起始 paper_id")
+    lit_traverse.add_argument("--hops", type=int, default=2, help="最大跳数（默认 2）")
+    lit_traverse.add_argument("--grounded-only", action="store_true", help="仅遍历已锚定引文边")
+    charter = research_commands.add_parser(
+        "charter", help="M8 基于文献空白的自主研究宪章提案与离线核验")
+    charter_commands = charter.add_subparsers(dest="charter_command", required=True)
+    charter_propose = charter_commands.add_parser(
+        "propose", help="基于文献图谱空白生成未注册研究宪章草案")
+    charter_propose.add_argument("--index", type=Path, required=True, help="文献图谱 SQLite 索引路径")
+    charter_propose.add_argument("--out", type=Path, required=True, help="输出 ResearchCharter JSON 路径")
+    charter_propose.add_argument("--topic", default=None, help="可选主题过滤词")
+    charter_propose.add_argument("--max-gaps", type=int, default=3, help="纳入宪章的最大空白数")
+    charter_propose.add_argument("--evaluator", default="mae-v1", help="目标评估器 ID")
+    charter_propose.add_argument("--threshold", type=float, default=0.05, help="最小有效改进阈值")
+    charter_verify = charter_commands.add_parser(
+        "verify", help="针对文献图谱离线核验研究宪章的 span 锚定与认识论门禁")
+    charter_verify.add_argument("--charter", type=Path, required=True, help="ResearchCharter JSON 路径")
+    charter_verify.add_argument("--index", type=Path, required=True, help="文献图谱 SQLite 索引路径")
     execute_design = research_commands.add_parser(
         "execute-design", help="在沙箱中执行匹配已预注册候选的冻结设计")
     execute_design.add_argument("run_dir", type=Path)
@@ -830,6 +864,75 @@ def main(argv=None):
                     serve_worker(args.jobs_root, args.revisions, args.host, args.port,
                                  args.token_env)
                     return 0
+            elif args.research_command == "literature":
+                from .literature import LiteratureGraphStore, ingest_corpus
+                if args.literature_command == "index":
+                    with LiteratureGraphStore(args.index, readonly=False) as lit_store:
+                        summary = ingest_corpus(lit_store, args.corpus, rebuild=args.rebuild)
+                        result = {
+                            "index_path": str(Path(args.index).resolve()),
+                            **summary,
+                            "stats": lit_store.stats(),
+                        }
+                elif args.literature_command == "gaps":
+                    with LiteratureGraphStore(args.index, readonly=True) as lit_store:
+                        gaps = lit_store.find_knowledge_gaps(limit=args.limit, topic=args.topic)
+                        contradictions = lit_store.find_contradictions(
+                            topic=args.topic, verified_only=True
+                        )
+                        result = {
+                            "index_path": str(Path(args.index).resolve()),
+                            "stats": lit_store.stats(),
+                            "contradictions": contradictions,
+                            "gaps": [g.to_dict() for g in gaps],
+                        }
+                else:
+                    with LiteratureGraphStore(args.index, readonly=True) as lit_store:
+                        result = lit_store.traverse_citations(
+                            args.paper,
+                            max_hops=args.hops,
+                            grounded_only=args.grounded_only,
+                        )
+            elif args.research_command == "charter":
+                from .literature import LiteratureGraphStore
+                from .research.charter import (
+                    CharterFormulator,
+                    compile_charter_to_preregistration_draft,
+                    load_charter,
+                    save_charter,
+                    validate_charter,
+                )
+                if args.charter_command == "propose":
+                    with LiteratureGraphStore(args.index, readonly=True) as lit_store:
+                        formulator = CharterFormulator(
+                            evaluator_id=args.evaluator,
+                            threshold=args.threshold,
+                        )
+                        charter_obj = formulator.propose(
+                            lit_store,
+                            topic=args.topic,
+                            max_gaps=args.max_gaps,
+                        )
+                        validation = validate_charter(charter_obj, lit_store)
+                        if not validation.ok:
+                            raise ProtocolError(
+                                "Proposed charter failed validation: "
+                                + "; ".join(f"{i.code}({i.path})" for i in validation.issues)
+                            )
+                        saved_path = save_charter(charter_obj, args.out)
+                        draft = compile_charter_to_preregistration_draft(charter_obj, lit_store)
+                        result = {
+                            "status": "proposed",
+                            "charter_path": str(saved_path.resolve()),
+                            "charter": charter_obj.to_dict(),
+                            "validation": validation.to_dict(),
+                            "preregistration_draft": draft,
+                        }
+                else:
+                    raw_charter = load_charter(args.charter)
+                    with LiteratureGraphStore(args.index, readonly=True) as lit_store:
+                        validation = validate_charter(raw_charter, lit_store)
+                        result = validation.to_dict()
             elif args.research_command == "init":
                 if bool(args.base_url) != bool(args.model):
                     raise ProtocolError("--base-url 和 --model 必须同时提供")
@@ -1506,6 +1609,9 @@ def main(argv=None):
             return 1
         if (args.command == "research" and args.research_command == "bundle"
                 and args.bundle_command == "verify" and not result.get("ok")):
+            return 1
+        if (args.command == "research" and args.research_command == "charter"
+                and args.charter_command == "verify" and not result.get("ok")):
             return 1
         if args.command == "demo" and args.demo_command == "smoke" and not result.get("ok"):
             return 1
