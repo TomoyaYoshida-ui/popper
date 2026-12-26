@@ -171,6 +171,7 @@ export function WorkbenchShell({
   const active = layout.tabs.find((tab) => tab.id === layout.activeTab)
   const fileContext = active?.kind === 'files' || active?.kind === 'file'
   const hasFileTabs = layout.tabs.some((tab) => tab.kind === 'files' || tab.kind === 'file')
+  const hasWorkTabs = layout.tabs.length > 0
   const showModeCanvas = activeMode !== 'stream' && !!renderModeView
 
   useEffect(() => {
@@ -538,11 +539,12 @@ export function WorkbenchShell({
                 </PanelBoundary>
               </section>
             ) : (
-              <div className="workbench-columns" aria-busy={!!transition}>
-                <div className="chat-column" style={{ width: layout.chatWidth }}>
+              <div className={`workbench-columns ${hasWorkTabs ? '' : 'no-work-tabs'}`} aria-busy={!!transition}>
+                <div className="chat-column" style={hasWorkTabs ? { width: layout.chatWidth } : undefined}>
                   <PanelBoundary key={contextKey}>{renderChat(contextKey, openResource, selectedRun?.run_dir.split(/[\\/]/).pop() ?? null)}</PanelBoundary>
                 </div>
-                {splitter('chatWidth', '调整对话宽度')}
+                {hasWorkTabs && splitter('chatWidth', '调整对话宽度')}
+                {hasWorkTabs && (
                 <section className="work-column" aria-label="研究与文件工作区">
                   {!!research?.runs.length && (
                     <div className="workspace-study-picker">
@@ -652,6 +654,7 @@ export function WorkbenchShell({
                     )}
                   </div>
                 </section>
+                )}
               </div>
             )}
 

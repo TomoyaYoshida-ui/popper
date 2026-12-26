@@ -172,4 +172,16 @@ describe('workbench interactions', () => {
     expect(lifecycle.mounted).toHaveBeenCalledOnce()
     expect(screen.getByLabelText('有未保存内容')).toBeTruthy()
   })
+  it('expands the centered chat stream to full canvas when all workspace tabs are closed', () => {
+    const { container } = render(<WorkbenchShell workspace={workspace} chat={chat} research={null} error={null} connected terminalAvailable={false}
+      onRetry={vi.fn()} onDismissError={vi.fn()} onNewSession={vi.fn(async () => undefined)} onSelectSession={vi.fn(async () => undefined)} onSwitchProject={vi.fn(async () => undefined)} onMaterialize={vi.fn()}
+      renderChat={() => <p>focused stream</p>} renderTab={() => <div>study content</div>} renderLogs={() => null} renderAudit={() => null} />)
+    expect(screen.getByRole('region', { name: '研究与文件工作区' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '关闭 Study' }))
+    expect(screen.queryByRole('region', { name: '研究与文件工作区' })).toBeNull()
+    expect(container.querySelector('.workbench-columns.no-work-tabs')).toBeTruthy()
+    expect(screen.getByText('focused stream')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Study 与研究' }))
+    expect(screen.getByRole('region', { name: '研究与文件工作区' })).toBeTruthy()
+  })
 })

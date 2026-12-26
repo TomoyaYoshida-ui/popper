@@ -1,9 +1,9 @@
 /* Base reset, typography scale, and shared research-view primitives.
  * Theme color tokens live exclusively in studio.css (single source of truth). */
 :root {
-  --font: "Inter", "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
+  --font: "Inter", "SF Pro Text", "Segoe UI Variable", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
   --sans: var(--font);
-  --mono: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+  --mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, "SF Mono", Consolas, monospace;
   --radius: 10px;
   --radius-sm: 6px;
   --radius-lg: 14px;

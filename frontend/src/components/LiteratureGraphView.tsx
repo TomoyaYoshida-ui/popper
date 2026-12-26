@@ -384,7 +384,9 @@ export function LiteratureGraphView({
                         {paper.year != null && <span style={styles.metaText}>{paper.year}</span>}
                         {paper.arxiv_id && <code style={styles.monoMuted}>arXiv:{paper.arxiv_id}</code>}
                         {paper.doi && <code style={styles.monoMuted}>DOI:{paper.doi}</code>}
-                        <span style={styles.metaText}>{paperClaimCount} grounded claims</span>
+                        <span style={styles.metaText}>
+                          {paperClaimCount} grounded {paperClaimCount === 1 ? 'claim' : 'claims'}
+                        </span>
                       </div>
                       <div style={styles.chipRow}>
                         {paper.ft_id && (

@@ -311,7 +311,7 @@ function makeM11Payload(): M11MechanismPayload {
         { node_id: 'symplectic_splitting', label: 'Yoshida-4 Splitting', role: 'intervention' },
         { node_id: 'phase_space_volume', label: 'Liouville det(J)=1', role: 'mediator' },
         { node_id: 'energy_drift', label: 'Bounded Energy Drift', role: 'outcome' },
-        { node_id: 'truncation_order', label: 'Local Order O(dt^5)', role: 'confounder' },
+        { node_id: 'truncation_order', label: 'Local Truncation Order O(dt^5)', role: 'confounder' },
       ],
       edges: [
         { source: 'symplectic_splitting', target: 'phase_space_volume', sign: 'positive', description: 'Canonical drift/kick' },
@@ -443,10 +443,16 @@ function makeM12Payload(): M12PaperPayload {
     manuscript_md: [
       '# Proof-Carrying Symplectic Dynamics',
       '',
+      '**Authors:** Popper Pipeline · **Paper ID:** `PAPER-henon-heiles-symplectic-v1`',
+      '',
       '## Abstract',
       '',
       'Prior work debates symplectic structure [[ref:chen2019srnn|FT-fe489fc5df94cf52|05d993ad0eb9]].',
       'Yoshida splitting achieves a reduction ratio of 12.28 [[ev:chaotic_reduction_ratio|obs:OBS-m9-ratio-ch|rcpt:b0aafacab5bc]].',
+      '',
+      '| Integrator | Symplectic | Regular Max Drift | Chaotic Max Drift | Liouville |det(J)-1| |',
+      '| --- | --- | --- | --- | --- |',
+      '| Yoshida Splitting (4th-order) | Yes | 1.50e-6 [[ev:chaotic_reduction_ratio|obs:OBS-m9-ratio-ch]] | 3.11e-6 | 8.58e-12 |',
     ].join('\n'),
     manuscript_tex: '\\documentclass{article}\n\\begin{document}\nProof-Carrying Paper\n\\end{document}',
     manifest: {
@@ -543,6 +549,9 @@ describe('LiteratureGraphView (M8)', () => {
     expect(screen.getByText('Symplectic Recurrent Neural Networks')).toBeTruthy()
     expect(screen.getByText('Deconstructing Inductive Biases of HNNs')).toBeTruthy()
     expect(screen.getByText('CTR-symplectic-vs-gruver')).toBeTruthy()
+    // Singular pluralization for 1 grounded claim
+    expect(screen.getAllByText('1 grounded claim').length).toBe(2)
+    expect(screen.queryByText('1 grounded claims')).toBeNull()
 
     // Quarantined hallucination counter = 1 claim + 1 citation = 2
     const quarantineCard = screen.getByTestId('quarantined-hallucination-counter')
@@ -669,8 +678,11 @@ describe('MechanismPaperView (M11–M12)', () => {
       />,
     )
 
-    // M11 Causal DAG & Verdict
-    expect(screen.getByRole('img', { name: /Causal DAG for PROG-henon-heiles-symplectic-v1/i })).toBeTruthy()
+    // M11 Causal DAG & Verdict + word-boundary wrapping (O(dt^5) never split mid-token)
+    const dagSvg = screen.getByRole('img', { name: /Causal DAG for PROG-henon-heiles-symplectic-v1/i })
+    expect(dagSvg).toBeTruthy()
+    const svgTextLines = Array.from(dagSvg.querySelectorAll('text')).map((el) => el.textContent ?? '')
+    expect(svgTextLines.some((line) => line.includes('O(dt^5)'))).toBe(true)
     expect(screen.getByTestId('mechanism-verdict-badge').textContent).toContain(
       'mechanistically_corroborated_within_tested_interventions',
     )
@@ -686,10 +698,26 @@ describe('MechanismPaperView (M11–M12)', () => {
 
     // Switch segmented tab to Proof-Carrying Paper (M12)
     fireEvent.click(screen.getByRole('tab', { name: /Proof-Carrying Paper \(M12\)/i }))
+    const reader = screen.getByLabelText('Rendered proof-carrying manuscript')
     expect(screen.getByText('Proof-Carrying Symplectic Dynamics')).toBeTruthy()
     expect(screen.getByText('accept_verified')).toBeTruthy()
     expect(screen.getByText('FREQ-001')).toBeTruthy()
     expect(screen.getByText(/execution_ready=false/i)).toBeTruthy()
+
+    // Inline **bold** and `code` render semantically with zero literal markers
+    expect(reader.querySelector('strong')?.textContent).toBe('Authors:')
+    expect(within(reader).getByText('PAPER-henon-heiles-symplectic-v1').tagName).toBe('CODE')
+    expect(reader.textContent).not.toContain('**Authors:**')
+
+    // Markdown table preserves |det(J)-1| header in 5 columns and renders clickable [[ev:...]] pill inside cells
+    const tableHeaders = Array.from(reader.querySelectorAll('th')).map((th) => th.textContent?.trim())
+    expect(tableHeaders).toEqual([
+      'Integrator',
+      'Symplectic',
+      'Regular Max Drift',
+      'Chaotic Max Drift',
+      'Liouville |det(J)-1|',
+    ])
 
     // Click [[ref:...]] pill -> opens citation inspector with verbatim excerpt
     fireEvent.click(screen.getByRole('button', { name: /\[chen2019srnn/i }))
@@ -701,8 +729,10 @@ describe('MechanismPaperView (M11–M12)', () => {
       expect(refInspect.quote).toContain('Symplectic integrators respect conserved quantities')
     }
 
-    // Click [[ev:...]] pill -> opens observation inspector with value + receipt hash
-    fireEvent.click(screen.getByRole('button', { name: /ev:chaotic_reduction_ratio/i }))
+    // Click [[ev:...]] pill in prose AND inside table cell -> opens observation inspector with value + receipt hash
+    const evButtons = screen.getAllByRole('button', { name: /ev:chaotic_reduction_ratio/i })
+    expect(evButtons.length).toBe(2)
+    fireEvent.click(evButtons[1])
     expect(onInspect).toHaveBeenCalledTimes(3)
     const evInspect = onInspect.mock.calls[2][0]
     expect(evInspect.kind).toBe('obs')

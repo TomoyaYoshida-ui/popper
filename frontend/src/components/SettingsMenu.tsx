@@ -9,28 +9,44 @@ const THEMES = [
   { key: 'light', label: '象牙白' },
 ] as const
 
-export function applyTheme(key: string) {
+const THEME_EXPLICIT_KEY = 'popper-theme-explicit'
+
+export function resolveInitialTheme(): string {
+  try {
+    const saved = localStorage.getItem('theme')
+    if (saved === 'bright' && localStorage.getItem(THEME_EXPLICIT_KEY) !== '1') {
+      return DEFAULT_THEME
+    }
+    if (THEMES.some((item) => item.key === saved)) return saved!
+  } catch { /* Use the default theme. */ }
+  return DEFAULT_THEME
+}
+
+export function applyTheme(key: string, explicit = false) {
   if (key === 'warm') document.documentElement.removeAttribute('data-theme')
   else document.documentElement.setAttribute('data-theme', key)
-  try { localStorage.setItem('theme', key) } catch { /* Theme still works without storage. */ }
+  try {
+    localStorage.setItem('theme', key)
+    if (explicit) localStorage.setItem(THEME_EXPLICIT_KEY, '1')
+  } catch { /* Theme still works without storage. */ }
 }
 
 /** Only expose the theme setting that the workbench actually implements. */
 export function SettingsMenu({ placement = 'top' }: { placement?: 'top' | 'rail' }) {
   const [open, setOpen] = useState(false)
-  const [theme, setTheme] = useState(() => {
-    let saved: string | null = null
-    try { saved = localStorage.getItem('theme') } catch { /* Use the default theme. */ }
-    return THEMES.some((item) => item.key === saved) ? saved! : DEFAULT_THEME
-  })
+  const [theme, setTheme] = useState(() => resolveInitialTheme())
+  const explicitRef = useRef(false)
   const boxRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
 
-  useEffect(() => { applyTheme(theme) }, [theme])
+  useEffect(() => { applyTheme(theme, explicitRef.current) }, [theme])
   useEffect(() => {
     const sync = (event: Event) => {
       const next = (event as CustomEvent<string>).detail
-      if (THEMES.some((item) => item.key === next)) setTheme(next)
+      if (THEMES.some((item) => item.key === next)) {
+        explicitRef.current = true
+        setTheme(next)
+      }
     }
     window.addEventListener('popper:theme-change', sync)
     return () => window.removeEventListener('popper:theme-change', sync)
@@ -52,6 +68,7 @@ export function SettingsMenu({ placement = 'top' }: { placement?: 'top' | 'rail'
   }, [open])
 
   const pickTheme = (key: string) => {
+    explicitRef.current = true
     setTheme(key)
     setOpen(false)
   }

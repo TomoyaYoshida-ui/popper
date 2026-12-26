@@ -52,6 +52,38 @@ function edgeSignSymbol(sign: string): string {
   return sign
 }
 
+function wrapSvgLabel(label: string, maxChars = 28, maxLines = 3): string[] {
+  const words = label.trim().split(/\s+/).filter(Boolean)
+  if (words.length === 0) return ['']
+  const lines: string[] = []
+  let current = ''
+  for (const word of words) {
+    if (!current) {
+      current = word
+      continue
+    }
+    if (`${current} ${word}`.length <= maxChars) {
+      current = `${current} ${word}`
+    } else {
+      lines.push(current)
+      current = word
+      if (lines.length === maxLines - 1) {
+        // Remaining words go on the final line (truncated cleanly if overflow)
+        continue
+      }
+    }
+  }
+  if (current) lines.push(current)
+  if (lines.length <= maxLines) return lines
+  const clamped = lines.slice(0, maxLines)
+  const overflow = lines.slice(maxLines).join(' ')
+  const combinedLast = `${clamped[maxLines - 1]} ${overflow}`
+  clamped[maxLines - 1] = combinedLast.length > maxChars
+    ? `${combinedLast.slice(0, maxChars - 1)}…`
+    : combinedLast
+  return clamped
+}
+
 function computeDagLayout(nodes: MechanismNode[]) {
   const columns: Record<string, number> = {
     intervention: 0,
@@ -67,13 +99,13 @@ function computeDagLayout(nodes: MechanismNode[]) {
   // Place mediators above confounders in middle column
   colBuckets[1].sort((a, b) => (a.role === 'confounder' ? 1 : 0) - (b.role === 'confounder' ? 1 : 0))
 
-  const nodeWidth = 210
-  const nodeHeight = 64
-  const colX = [24, 286, 548]
+  const nodeWidth = 236
+  const nodeHeight = 76
+  const colX = [20, 294, 568]
   const rowGap = 24
   const maxRows = Math.max(1, colBuckets[0].length, colBuckets[1].length, colBuckets[2].length)
-  const svgHeight = Math.max(200, maxRows * (nodeHeight + rowGap) + 32)
-  const svgWidth = 782
+  const svgHeight = Math.max(220, maxRows * (nodeHeight + rowGap) + 36)
+  const svgWidth = 824
 
   const positioned = new Map<string, { node: MechanismNode; x: number; y: number; cx: number; cy: number }>()
   for (const colIdx of [0, 1, 2]) {
@@ -95,7 +127,63 @@ function computeDagLayout(nodes: MechanismNode[]) {
   return { positioned, svgWidth, svgHeight, nodeWidth, nodeHeight }
 }
 
-const PROOF_TOKEN_RE = /(\[\[(?:ev|ref):[^\]]+\]\])/g
+const INLINE_TOKEN_RE = /(\[\[(?:ev|ref):[^\]]+\]\]|\*\*[^*\n]+\*\*|`[^`\n]+`)/g
+
+function splitMarkdownTableCells(row: string, expectedCols?: number): string[] {
+  const trimmed = row.trim()
+  const inner = trimmed.replace(/^\|/, '').replace(/\|$/, '')
+
+  const splitOutsideTokens = (requireSurroundingSpace: boolean): string[] => {
+    const cells: string[] = []
+    let buf = ''
+    let inBracket = false
+    let inCode = false
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i]
+      const next = inner[i + 1]
+      if (!inCode && ch === '[' && next === '[') {
+        inBracket = true
+        buf += '[['
+        i += 1
+        continue
+      }
+      if (inBracket && ch === ']' && next === ']') {
+        inBracket = false
+        buf += ']]'
+        i += 1
+        continue
+      }
+      if (!inBracket && ch === '`') {
+        inCode = !inCode
+        buf += ch
+        continue
+      }
+      if (!inBracket && !inCode && ch === '|') {
+        const prevCh = i > 0 ? inner[i - 1] : ''
+        const nextCh = i + 1 < inner.length ? inner[i + 1] : ''
+        const hasSpaces = /\s/.test(prevCh) && /\s/.test(nextCh)
+        if (!requireSurroundingSpace || hasSpaces) {
+          cells.push(buf.trim())
+          buf = ''
+          continue
+        }
+      }
+      buf += ch
+    }
+    cells.push(buf.trim())
+    return cells
+  }
+
+  const spacedCells = splitOutsideTokens(true)
+  if (expectedCols !== undefined && spacedCells.length === expectedCols) {
+    return spacedCells
+  }
+  const rawCells = splitOutsideTokens(false)
+  if (expectedCols !== undefined && rawCells.length === expectedCols) {
+    return rawCells
+  }
+  return spacedCells.length >= 2 ? spacedCells : rawCells
+}
 
 function renderInlineProofText(
   text: string,
@@ -104,8 +192,23 @@ function renderInlineProofText(
   verificationOk: boolean | undefined,
   onInspect?: (item: InspectorItem) => void,
 ): ReactNode[] {
-  const segments = text.split(PROOF_TOKEN_RE)
+  const segments = text.split(INLINE_TOKEN_RE)
   return segments.map((seg, idx) => {
+    if (!seg) return null
+    if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
+      return (
+        <strong key={`b-${idx}`} style={styles.inlineBold}>
+          {renderInlineProofText(seg.slice(2, -2), citationsByKey, metricsById, verificationOk, onInspect)}
+        </strong>
+      )
+    }
+    if (seg.startsWith('`') && seg.endsWith('`') && seg.length > 2) {
+      return (
+        <code key={`code-${idx}`} style={styles.inlineCode}>
+          {seg.slice(1, -1)}
+        </code>
+      )
+    }
     if (seg.startsWith('[[ref:') && seg.endsWith(']]')) {
       const inner = seg.slice(6, -2)
       const [citeKey, ftId, spanPrefix] = inner.split('|')
@@ -195,17 +298,22 @@ function renderProofMarkdown(
         tableLines.push(lines[i].trim())
         i += 1
       }
-      const parseCells = (row: string) =>
-        row.replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim())
-      const headers = parseCells(tableLines[0])
-      const bodyRows = tableLines.slice(2).map(parseCells)
+      const expectedCols = tableLines[1]
+        .trim()
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|').length
+      const headers = splitMarkdownTableCells(tableLines[0], expectedCols)
+      const bodyRows = tableLines.slice(2).map((row) => splitMarkdownTableCells(row, expectedCols))
       blocks.push(
         <div key={`tbl-${i}`} style={styles.tableWrap}>
           <table style={styles.table}>
             <thead>
               <tr>
                 {headers.map((h, hIdx) => (
-                  <th key={hIdx} style={styles.th}>{h}</th>
+                  <th key={hIdx} style={styles.th}>
+                    {renderInlineProofText(h, citationsByKey, metricsById, verificationOk, onInspect)}
+                  </th>
                 ))}
               </tr>
             </thead>
@@ -549,9 +657,7 @@ export function MechanismPaperView({
                 const pos = dagLayout.positioned.get(node.node_id)
                 if (!pos) return null
                 const stroke = nodeStrokeColor(node.role)
-                const labelLines = node.label.length > 28
-                  ? [node.label.slice(0, 28), node.label.slice(28, 56)]
-                  : [node.label]
+                const labelLines = wrapSvgLabel(node.label, 28, 3)
                 const relatedTests = mechPayload.results.filter((r) => {
                   const spec = tests.find((t) => t.test_id === r.test_id)
                   return spec?.target_nodes.includes(node.node_id)
@@ -605,8 +711,8 @@ export function MechanismPaperView({
                       strokeWidth="1.25"
                     />
                     <text
-                      x={pos.x + 10}
-                      y={pos.y + 17}
+                      x={pos.x + 14}
+                      y={pos.y + 19}
                       fill={stroke}
                       fontSize="10"
                       fontFamily="var(--mono)"
@@ -617,8 +723,8 @@ export function MechanismPaperView({
                     {labelLines.map((line, lIdx) => (
                       <text
                         key={lIdx}
-                        x={pos.x + 10}
-                        y={pos.y + 34 + lIdx * 14}
+                        x={pos.x + 14}
+                        y={pos.y + 37 + lIdx * 15}
                         fill="var(--fg)"
                         fontSize="11.5"
                       >
@@ -1169,6 +1275,17 @@ const styles: Record<string, React.CSSProperties> = {
   paperP: { fontSize: 13.5, color: 'var(--fg)', margin: '0 0 10px', lineHeight: 1.75 },
   paperUl: { margin: '6px 0 12px', paddingLeft: 18 },
   paperLi: { fontSize: 12.5, color: 'var(--muted)', marginBottom: 6, lineHeight: 1.6 },
+  inlineBold: { fontWeight: 600, color: 'var(--fg)' },
+  inlineCode: {
+    fontFamily: 'var(--mono)',
+    fontSize: '0.9em',
+    color: 'var(--fg)',
+    background: 'var(--panel)',
+    border: '1px solid var(--border)',
+    borderRadius: 4,
+    padding: '1px 5px',
+    fontVariantNumeric: 'tabular-nums',
+  },
   refPill: {
     display: 'inline-flex',
     alignItems: 'center',

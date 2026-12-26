@@ -25,6 +25,21 @@ describe('Studio theme controls', () => {
     expect(document.activeElement).toBe(trigger)
     expect(localStorage.getItem('theme')).toBe('cool')
   })
+  it('upgrades legacy auto-saved bright default to cool while persisting explicit bright selection', () => {
+    localStorage.setItem('theme', 'bright')
+    const { unmount } = render(<SettingsMenu placement="rail" />)
+    expect(document.documentElement.getAttribute('data-theme')).toBe('cool')
+    expect(localStorage.getItem('theme')).toBe('cool')
+
+    fireEvent.click(screen.getByRole('button', { name: '设置主题' }))
+    fireEvent.click(screen.getByRole('button', { name: '纯白' }))
+    expect(document.documentElement.getAttribute('data-theme')).toBe('bright')
+    expect(localStorage.getItem('theme')).toBe('bright')
+    unmount()
+
+    render(<SettingsMenu placement="rail" />)
+    expect(document.documentElement.getAttribute('data-theme')).toBe('bright')
+  })
   it('uses hidden SVGs, keeping actions named by their visible labels', () => {
     const { container } = render(<button><WorkbenchIcon kind="files" />打开文件</button>)
     expect(screen.getByRole('button', { name: '打开文件' })).toBeTruthy()
