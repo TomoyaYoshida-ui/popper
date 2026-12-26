@@ -385,6 +385,45 @@ _V2_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "popper_compile_mechanism",
+        "description": "Compile a causal DAG MechanisticProgram into a deterministic 4-class DiscriminatingTestBattery (pure, stateless).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "program": {"type": "object"},
+            },
+            "required": ["program"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "popper_compile_paper",
+        "description": "Compile a proof-carrying PaperDocument (LaTeX + Markdown + manifest) into out_dir strictly inside allowed_roots.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "doc": {"type": "object"},
+                "out_dir": {"type": "string"},
+                "literature_index": {"type": "string"},
+            },
+            "required": ["doc", "out_dir"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "popper_verify_paper",
+        "description": "Read-only offline verification of a compiled proof-carrying paper directory strictly inside allowed_roots.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paper_dir": {"type": "string"},
+                "literature_index": {"type": "string"},
+            },
+            "required": ["paper_dir"],
+            "additionalProperties": False,
+        },
+    },
 ]
 _V2_REGISTERED_TOOL_NAMES = frozenset(tool["name"] for tool in _V2_TOOL_DEFINITIONS)
 
@@ -1472,6 +1511,61 @@ class MCPServer(_BasePopperMCPServer):
                         dev_budget=dev_budget,
                     )
                     return coord.run(topic=topic).to_dict()
+
+        if name == "popper_compile_mechanism":
+            if set(args) != {"program"} or not isinstance(args.get("program"), dict):
+                raise ProtocolError("popper_compile_mechanism 参数不合法")
+            from .mechanism import InterventionCompiler
+
+            return InterventionCompiler().compile(args["program"]).to_dict()
+
+        if name == "popper_compile_paper":
+            allowed_keys = {"doc", "out_dir", "literature_index"}
+            if not {"doc", "out_dir"} <= set(args) or set(args) - allowed_keys:
+                raise ProtocolError("popper_compile_paper 参数不合法")
+            if not isinstance(args.get("doc"), dict):
+                raise ProtocolError("doc 必须是 JSON 对象")
+            out_dir = self._resolve_inside_roots(
+                args["out_dir"], must_exist=False, expect_dir=None
+            )
+            if out_dir.exists() and not out_dir.is_dir():
+                raise ProtocolError(f"out_dir 必须是目录路径: {out_dir.name}")
+            from contextlib import nullcontext
+            from .literature import LiteratureGraphStore
+            from .paper import ProofCarryingPaperCompiler
+
+            lit_ctx = (
+                LiteratureGraphStore(
+                    self._resolve_literature_index(args["literature_index"]), readonly=True
+                )
+                if args.get("literature_index") is not None
+                else nullcontext(None)
+            )
+            with lit_ctx as lit_store:
+                return ProofCarryingPaperCompiler().compile(
+                    args["doc"], out_dir, literature_store=lit_store
+                ).to_dict()
+
+        if name == "popper_verify_paper":
+            allowed_keys = {"paper_dir", "literature_index"}
+            if "paper_dir" not in args or set(args) - allowed_keys:
+                raise ProtocolError("popper_verify_paper 参数不合法")
+            paper_dir = self._resolve_inside_roots(
+                args["paper_dir"], must_exist=True, expect_dir=True
+            )
+            from contextlib import nullcontext
+            from .literature import LiteratureGraphStore
+            from .paper import verify_compiled_paper
+
+            lit_ctx = (
+                LiteratureGraphStore(
+                    self._resolve_literature_index(args["literature_index"]), readonly=True
+                )
+                if args.get("literature_index") is not None
+                else nullcontext(None)
+            )
+            with lit_ctx as lit_store:
+                return verify_compiled_paper(paper_dir, literature_store=lit_store).to_dict()
 
         raise ProtocolError(f"未注册的 MCP 工具: {name}")
 

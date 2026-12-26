@@ -301,6 +301,29 @@
 |---|---|
 | 11 文件 M10 + M9 + M8 + MCP 回归套件（`test_m10_swarm_protocol_and_gate` / `test_m10_swarm_coordinator` / `test_m10_swarm_e2e_and_mcp` / `test_m9_repo_evolution` / `test_m9_async_container_workers` / `test_m9_real_repo_e2e` / `test_m8_literature_graph` / `test_m8_charter_formulation` / `test_m8_e2e_and_mcp` / `test_mcp_v2_and_attach_integrations` / `test_mcp_and_attach`） | **70 passed**（**0 failed**，143.46s）。 |
 
+---
+
+## 2026-12-27：M11 + M12 封顶验收（因果干预编译器、携带证明论文工坊与 M8–M12 全链路）
+
+**实现范围**（分支 `autopilot`，基于 `2324c02`；`scientific_authority.py` / `scientific_execution.py` / `research.sqlite` schema 全程零改动）：
+
+- **M11 机制与因果干预编译器**（`popper/mechanism/`：`__init__.py`、`program.py`、`compiler.py`、`adjudicator.py`、`tests/test_m11_mechanism_compiler.py`）：
+  - 严格因果 DAG `MechanisticProgram`（`popper.mechanism-program/v1`，拒绝环路/自环/非法端点）。
+  - 确定性编译 4 类必测干预矩阵 `DiscriminatingTestBattery`（`negative_control`、`targeted_ablation`、`invariance_perturbation`、`formal_invariant_check` + `battery_sha256`）。
+  - fail-closed `MechanismAdjudicator` 裁决优先级 `confounded > refuted > inconclusive > mechanistically_corroborated_within_tested_interventions`（绝不宣称绝对证明）。
+- **M12 携带证明论文工坊与对抗式同行评审回路**（`popper/paper/`：`__init__.py`、`ast_nodes.py`、`compiler.py`、`peer_review.py`、`tests/test_m12_proof_carrying_paper.py`）：
+  - 密码学绑定论文 AST `PaperDocument`（`popper.proof-carrying-paper/v1`，拒绝 NaN/Inf/bool 指标）。
+  - fail-closed `ProofCarryingPaperCompiler` 输出确定性 `manuscript.tex`、`manuscript.md`、`paper_ast.json`、`paper-manifest.json`（拦截未绑定裸数字、未验证引文、机制越权宣称与缺失 `limitations`）；离线 `verify_compiled_paper` 检出任意 1 字节篡改。
+  - `AdversarialPeerReviewer` 将 `major`/`blocking` 审稿意见路由为只读提案 `FollowUpDesignRequest(status="proposed_unregistered", execution_ready=False)`。
+- **CLI、MCP v2 与 M8→M10→M9→M11→M12 全链路封顶测试**（`popper/cli.py`、`popper/mcp_server.py`、`tests/test_m11_m12_full_scientist_e2e.py`、`tests/test_mcp_v2_and_attach_integrations.py`）：
+  - 新增 CLI `popper research mechanism compile|adjudicate`、`popper research paper compile|verify|review`；新增 3 个 MCP v2 工具（`popper_compile_mechanism`、`popper_compile_paper`、`popper_verify_paper`，v2 工具总数 **15** 个，legacy 模式与原有 12 工具零回归）。
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| 14 文件 M8–M12 + MCP 回归套件（`test_m11_mechanism_compiler` / `test_m12_proof_carrying_paper` / `test_m11_m12_full_scientist_e2e` / `test_m10_*` / `test_m9_*` / `test_m8_*` / `test_mcp_v2_and_attach_integrations` / `test_mcp_and_attach`） | **78 passed**（**0 failed**，156.98s）。 |
+| Tier-1 离线对抗套件（`evaluation/run_tier1_adversarial_suite.py`） | **32/32 PASS**（`ok: true`，194.08s，`confirmation_leaks=0`，`unresolved_tokens=0`，`v1_v2_ok=True`，`tamper_caught=7/7`）。 |
+
+
 
 
 

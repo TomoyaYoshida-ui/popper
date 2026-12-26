@@ -323,6 +323,18 @@ def main(argv=None):
     swarm_inspect = swarm_commands.add_parser(
         "inspect", help="只读检查并校验蜂群辩论队列哈希链与裁定记录")
     swarm_inspect.add_argument("--debate-db", type=Path, required=True, help="M10 辩论队列 SQLite 路径")
+    mech_cmd = research_commands.add_parser(
+        "mechanism", help="M11 机制与因果干预编译器及裁定门禁")
+    mech_commands = mech_cmd.add_subparsers(dest="mechanism_command", required=True)
+    mech_compile = mech_commands.add_parser(
+        "compile", help="将因果 DAG 机制程序编译为 4 类判别干预测试组")
+    mech_compile.add_argument("--program", type=Path, required=True, help="MechanisticProgram JSON 路径")
+    mech_compile.add_argument("--out", type=Path, required=True, help="输出 DiscriminatingTestBattery JSON 路径")
+    mech_adj = mech_commands.add_parser(
+        "adjudicate", help="根据干预测试结果执行 fail-closed 机制裁定")
+    mech_adj.add_argument("--battery", type=Path, required=True, help="DiscriminatingTestBattery JSON 路径")
+    mech_adj.add_argument("--results", type=Path, required=True, help="InterventionTestResult 列表 JSON 路径")
+    mech_adj.add_argument("--out", type=Path, default=None, help="可选输出 MechanismVerdict JSON 路径")
     execute_design = research_commands.add_parser(
         "execute-design", help="在沙箱中执行匹配已预注册候选的冻结设计")
     execute_design.add_argument("run_dir", type=Path)
@@ -542,6 +554,19 @@ def main(argv=None):
     paper_publish.add_argument("project", type=Path)
     paper_publish.add_argument("--manuscript", type=Path, default=None)
     paper_publish.add_argument("--reason", default=None)
+    paper_compile = paper_commands.add_parser(
+        "compile", help="M12 编译携带密码学证据绑定的论文（LaTeX + Markdown + manifest）")
+    paper_compile.add_argument("--doc", type=Path, required=True, help="PaperDocument JSON 路径")
+    paper_compile.add_argument("--out-dir", type=Path, required=True, help="编译输出目录")
+    paper_compile.add_argument("--literature-index", type=Path, default=None, help="可选 M8 文献图谱 SQLite 索引")
+    paper_verify = paper_commands.add_parser(
+        "verify", help="M12 离线校验已编译论文的 SHA-256、证据绑定与认识论门禁")
+    paper_verify.add_argument("--paper-dir", type=Path, required=True, help="已编译论文目录")
+    paper_verify.add_argument("--literature-index", type=Path, default=None, help="可选 M8 文献图谱 SQLite 索引")
+    paper_review = paper_commands.add_parser(
+        "review", help="M12 运行对抗同行评审并生成只读后续实验提案")
+    paper_review.add_argument("--paper-dir", type=Path, required=True, help="已编译论文目录")
+    paper_review.add_argument("--literature-index", type=Path, default=None, help="可选 M8 文献图谱 SQLite 索引")
     for command, help_text in (
             ("review-bound", "校验证据绑定草稿并记录人工审校状态"),
             ("submit-bound", "校验证据绑定草稿后记录本地提交状态"),
@@ -1121,6 +1146,30 @@ def main(argv=None):
                         )
                         run_res = coord.run(topic=args.topic)
                         result = run_res.to_dict()
+            elif args.research_command == "mechanism":
+                from .mechanism import InterventionCompiler, MechanismAdjudicator
+                if args.mechanism_command == "compile":
+                    raw_prog = read_json(args.program)
+                    battery = InterventionCompiler().compile(raw_prog)
+                    result = battery.to_dict()
+                    args.out.parent.mkdir(parents=True, exist_ok=True)
+                    args.out.write_text(
+                        json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                        encoding="utf-8",
+                    )
+                else:
+                    raw_battery = read_json(args.battery)
+                    raw_results = read_json(args.results)
+                    if isinstance(raw_results, dict) and isinstance(raw_results.get("results"), list):
+                        raw_results = raw_results["results"]
+                    verdict = MechanismAdjudicator().adjudicate(raw_battery, raw_results)
+                    result = verdict.to_dict()
+                    if args.out is not None:
+                        args.out.parent.mkdir(parents=True, exist_ok=True)
+                        args.out.write_text(
+                            json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                            encoding="utf-8",
+                        )
             elif args.research_command == "init":
                 if bool(args.base_url) != bool(args.model):
                     raise ProtocolError("--base-url 和 --model 必须同时提供")
@@ -1301,35 +1350,66 @@ def main(argv=None):
                     if args.research_command == "benchmark" else
                     verify_cross_domain_benchmark(args.out_dir))
             elif args.research_command == "paper":
-                # 给 main() 末尾的 finally 去关：内联构造会让这个 sqlite 句柄没人接，
-                # 而在进程内调用 main()（工作台与测试都是）时它会一直开着。
-                experiment = Experiment(args.project)
-                flow = ManuscriptFlow(experiment)
-                if args.paper_command == "submit":
-                    result = flow.submit(args.manuscript, args.evidence_dir, args.reason)
-                elif args.paper_command == "review-bound":
-                    result = flow.review_bound(
-                        args.manuscript, args.research_run_dir, args.evidence_dir,
-                        args.draft_spec_json, args.reason)
-                elif args.paper_command == "submit-bound":
-                    result = flow.submit_bound(
-                        args.manuscript, args.research_run_dir, args.evidence_dir,
-                        args.draft_spec_json, args.reason)
-                elif args.paper_command == "publish":
-                    result = flow.publish(args.manuscript, args.reason)
-                elif args.paper_command == "publish-bound":
-                    result = flow.publish_bound(
-                        args.manuscript, args.research_run_dir, args.evidence_dir,
-                        args.draft_spec_json, args.reason)
-                elif args.paper_command == "revert":
-                    result = flow.revert(args.manuscript, args.to, args.reason)
-                elif args.paper_command == "recover-projection":
-                    result = flow.recover_interrupted_projection(
-                        args.manuscript, args.reason)
-                elif args.paper_command == "share":
-                    result = flow.share(args.manuscript, args.destination, args.community_dir)
+                if args.paper_command in {"compile", "verify", "review"}:
+                    from contextlib import nullcontext
+                    from .literature import LiteratureGraphStore
+                    from .paper import (
+                        AdversarialPeerReviewer,
+                        ProofCarryingPaperCompiler,
+                        verify_compiled_paper,
+                    )
+                    lit_ctx = (
+                        LiteratureGraphStore(args.literature_index, readonly=True)
+                        if args.literature_index is not None
+                        else nullcontext(None)
+                    )
+                    with lit_ctx as lit_store:
+                        if args.paper_command == "compile":
+                            raw_doc = read_json(args.doc)
+                            comp_res = ProofCarryingPaperCompiler().compile(
+                                raw_doc, args.out_dir, literature_store=lit_store
+                            )
+                            result = comp_res.to_dict()
+                        elif args.paper_command == "verify":
+                            ver_res = verify_compiled_paper(
+                                args.paper_dir, literature_store=lit_store
+                            )
+                            result = ver_res.to_dict()
+                        else:
+                            rev_res = AdversarialPeerReviewer().review(
+                                args.paper_dir, literature_store=lit_store
+                            )
+                            result = rev_res.to_dict()
                 else:
-                    result = flow.status()
+                    # 给 main() 末尾的 finally 去关：内联构造会让这个 sqlite 句柄没人接，
+                    # 而在进程内调用 main()（工作台与测试都是）时它会一直开着。
+                    experiment = Experiment(args.project)
+                    flow = ManuscriptFlow(experiment)
+                    if args.paper_command == "submit":
+                        result = flow.submit(args.manuscript, args.evidence_dir, args.reason)
+                    elif args.paper_command == "review-bound":
+                        result = flow.review_bound(
+                            args.manuscript, args.research_run_dir, args.evidence_dir,
+                            args.draft_spec_json, args.reason)
+                    elif args.paper_command == "submit-bound":
+                        result = flow.submit_bound(
+                            args.manuscript, args.research_run_dir, args.evidence_dir,
+                            args.draft_spec_json, args.reason)
+                    elif args.paper_command == "publish":
+                        result = flow.publish(args.manuscript, args.reason)
+                    elif args.paper_command == "publish-bound":
+                        result = flow.publish_bound(
+                            args.manuscript, args.research_run_dir, args.evidence_dir,
+                            args.draft_spec_json, args.reason)
+                    elif args.paper_command == "revert":
+                        result = flow.revert(args.manuscript, args.to, args.reason)
+                    elif args.paper_command == "recover-projection":
+                        result = flow.recover_interrupted_projection(
+                            args.manuscript, args.reason)
+                    elif args.paper_command == "share":
+                        result = flow.share(args.manuscript, args.destination, args.community_dir)
+                    else:
+                        result = flow.status()
             elif args.research_command == "campaign":
                 orch = Orchestrator(args.run_dir)
                 if args.campaign_command == "init":
@@ -1813,6 +1893,16 @@ def main(argv=None):
         if (args.command == "research" and args.research_command == "swarm"
                 and args.swarm_command == "inspect"
                 and not (result.get("chain_verification") or {}).get("ok")):
+            return 1
+        if (args.command == "research" and args.research_command == "mechanism"
+                and args.mechanism_command == "adjudicate"
+                and result.get("mechanism_status") != "mechanistically_corroborated_within_tested_interventions"):
+            return 1
+        if (args.command == "research" and args.research_command == "paper"
+                and args.paper_command in {"compile", "verify"} and not result.get("ok")):
+            return 1
+        if (args.command == "research" and args.research_command == "paper"
+                and args.paper_command == "review" and result.get("decision") != "accept_verified"):
             return 1
         if args.command == "demo" and args.demo_command == "smoke" and not result.get("ok"):
             return 1
