@@ -496,7 +496,7 @@ def _compile_from_snapshot_data(
         if reason not in bucket:
             bucket.append(reason)
 
-    for rev_id, rev in revision_manifests.items():
+    for rev_id, rev in sorted(revision_manifests.items()):
         identity = rev.get("identity") or {}
         parent = identity.get("parent_revision_id")
         if isinstance(parent, str) and parent:
@@ -551,7 +551,7 @@ def _compile_from_snapshot_data(
 
     # Also catch un-executed newer CodeRevisions for same design_id
     revs_by_design_manifest: dict[str, list[str]] = {}
-    for rev_id, rev in revision_manifests.items():
+    for rev_id, rev in sorted(revision_manifests.items()):
         did = (rev.get("identity") or {}).get("design_id")
         if isinstance(did, str) and did:
             revs_by_design_manifest.setdefault(did, []).append(rev_id)
@@ -1107,6 +1107,7 @@ def compile_live_evidence_from_bundle(
                 integrity_issues.append(f"Bundle CodeRevision diff 摘要校验失败: {rev_id}")
                 continue
         norm_revisions[rev_id] = rev
+    norm_revisions = dict(sorted(norm_revisions.items()))
 
     norm_diagnostics: list[dict] = []
     for item in diagnostics or []:

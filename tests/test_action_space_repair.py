@@ -1108,3 +1108,84 @@ def test_v3_second_gen_evolved_parent_code_context_and_prediction_validation_pre
         assert controller.store.verify()["ok"] is True
     finally:
         controller.close()
+
+
+@pytest.mark.skipif(not extra_available("analysis"), reason="analysis extra required")
+def test_v3_duplicate_failed_evolution_with_new_diag_ref_rejected_in_validation_not_fatal_crash(tmp_path):
+    """LH02 qwen-plus regression: resubmitting an identical failed evolution with updated diagnostic_refs must reject in validation (repairable), never crash with planner_or_execution_failure."""
+    from popper.research.diagnostics import load_diagnostics
+    from test_v3_open_evolution import BASE_MODEL_SOURCE
+
+    project = tmp_path / "dup_fail_project"
+    run_dir = tmp_path / "dup_fail_research"
+    info = _build_v3_engineering_retry_project(project, budget=2)
+    initialize(project)
+    ResearchController.initialize(project, run_dir, budget_cap=8)
+    controller = ResearchController(run_dir)
+    try:
+        runtime = controller.planning_runtime(session_id="dup-fail", max_experiments=2, max_engineering_retries=4)
+        h1 = info["hid_v1"]
+        step0 = runtime.apply_proposal(
+            {
+                "action": {
+                    "kind": "execute_candidate",
+                    "candidate_id": h1,
+                    "rationale": "Run initial candidate",
+                    "evidence_refs": [],
+                },
+                "assessment": None,
+            },
+            step=0,
+            sandboxed=True,
+        )
+        diag1 = load_diagnostics(run_dir)[0]["diag_id"]
+
+        # Step 1: UnexecutedRevision (adds quadratic branch without config_overrides)
+        bad_action = {
+            "kind": "evolve_hypothesis",
+            "parent_hypothesis_id": h1,
+            "mechanism": "Add quadratic branch without config_overrides",
+            "applicability": "dev",
+            "predictions": ["Quadratic branch reduces MAE on dev"],
+            "code_edits": [
+                {
+                    "path": "model.py",
+                    "edits": [
+                        {
+                            "old_text": '    if mode == "zero":\n        return 0.0',
+                            "new_text": '    if mode == "zero":\n        return 0.0\n    if mode == "quadratic":\n        return 1.0 * x + 4.0 * (x ** 2)',
+                        }
+                    ],
+                }
+            ],
+            "rationale": "Test quadratic branch",
+            "evidence_refs": [step0["observation_id"]],
+            "diagnostic_refs": [diag1],
+        }
+        step1 = runtime.apply_proposal({"action": bad_action, "assessment": None}, step=1, sandboxed=True)
+        assert step1["execution_status"] == "implementation_failed"
+        assert step1["error_type"] == "UnexecutedRevision"
+        assert runtime._remaining_experiments() == 1
+
+        # Step 2: Resubmit IDENTICAL code_edits/config_overrides/mechanism with the new failure DIAG-*
+        # Previously this passed _validate_action and crashed in evolve_open_hypothesis with
+        # ProtocolError("child design 与既有记录冲突") -> planner_or_execution_failure.
+        diags = load_diagnostics(run_dir)
+        fail_diag = next(d["diag_id"] for d in diags if d["hypothesis_id"] == step1["child_hypothesis_id"])
+        dup_action = {**bad_action, "diagnostic_refs": [diag1, fail_diag]}
+        ctx1 = runtime.context(sandboxed=True)
+        parsed_dup = runtime._parse_proposal_action(dup_action, ctx1)
+        with pytest.raises(ProtocolError) as dup_exc:
+            runtime._validate_action(parsed_dup, ctx1)
+        assert getattr(dup_exc.value, "details", None) == [
+            {"path": "action", "rule": "duplicate_failed_evolution"}
+        ]
+        fb = runtime._enrich_repair_feedback(
+            format_repair_feedback(dup_exc.value, action_kind="evolve_hypothesis", context=ctx1),
+            dup_exc.value,
+            ctx1,
+        )
+        assert any("config_overrides" in h for h in fb.get("repair_hints", []))
+        assert controller.store.verify()["ok"] is True
+    finally:
+        controller.close()

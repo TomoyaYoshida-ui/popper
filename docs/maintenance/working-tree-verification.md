@@ -210,6 +210,38 @@
   - 在 9 个正例偏移单元上，`qwen-plus` 在 `no_diagnostics` 为 `0/9` 进化、`0/9` 确认，开启 `DIAG-*`（`full_v3`）后升至 **`7/9`（77.8%）自主代码进化、`2/9` 确认**，两臂 34 单元合计仅 `6` 次契约拒绝、`0` 次 `planner_or_execution_failure`。
   - 45 次契约拒绝中 `39` 次（86.7%）及全部 `6` 次 `planner_or_execution_failure`（集中于 `LH02_interaction_regime`）来自轻量级 `qwen3.8-flash`，叠加 `LH01` 期间 `5` 次端点 `connection_failure`，导致 4 项门禁未达标（`full_v3.revision_rate >= 0.67` 实测 `0.6667`、`full_v3.post_refutation_recovery >= 0.50` 实测 `0.2778`、两模型臂 `action_contract_rejected_rate <= 0.02`）。
 
+---
+
+## 2026-12-26：M7.5 Discovery Engine Unlock 实测与收口验收
+
+**提交链**（分支 `autopilot`，基于 `8c684f2`）：
+`a59824c`（`search_replace` 增量代码补丁、`max_engineering_retries=4` 工程重试预算解耦、LLM 传输层指数退避）→ `9566150`（HTTP `4xx` 配额/欠费精准分类与 `unknown_usage_tokens=0` 结算、第 2 代 `H-evo-*` 父节点源码/哈希上下文投影、`normalize_tool_payload` 载荷规范化与 `prediction.py` `F1` 特征名误报修复）→ 本收口提交（Proof Bundle v2 修订目录确定性排序、重复失败进化前置拦截与实测归档）。
+
+### 真实双模型 M7.5 长程双消融实测（`qwen3.8-flash` + `qwen-plus`，提交 `9566150`）
+
+产出目录：`.acceptance/live-m7-long-horizon-eval-m75`（耗时 `5233.9s`，`sandbox_tier: windows_lowil_best_effort_network`，`322` 次 settled 请求 / `4,415,901` token）。
+
+- **门禁与关键指标对比（M7 基线 `8c684f2` → M7.5 `9566150`）**：
+  - 总体门禁：**`14/18 → 15/18`**（`full_v3` 两条核心发现门禁均转 PASS）。
+  - `full_v3` `revision_rate`：**`0.6667 → 1.0000`**（PASS）。
+  - `full_v3` `post_refutation_recovery`：**`0.2778 → 0.5556`**（PASS）。
+  - `full_v3` `confirmation_pass_rate`：**`0.2778 → 0.5556`**。
+  - 三臂零假设 `null_fdr`：全部保持 **`0.0000 <= 0.05`**（0 假发现）。
+  - 传输与计费可靠性：`connection_failure`、`provider_quota_exhausted`、`incompatible_request`、`unknown_usage_tokens` 全部为 **`0`**。
+  - 模型确认提升：`qwen3.8-flash` 确认单元 **`6 → 13`**，`qwen-plus` 确认单元 **`2 → 3`**。
+
+### 实测后收口修复与离线复验（本提交）
+
+1. **红线 Proof Bundle v2 确定性修复（1/85 离线重算不一致）**：
+   - `LH01_shifted_quadratic-full_v3-m0_qwen3_8_flash-s2` 因同一父修订下多子修订按 BFS 与字母序遍历顺序不同，导致 `claims/live-compiler-state.json` 的 `liveness_reasons` 出现 2 行顺序差异。
+   - 在 `popper/research/evidence_binding.py` 与 `popper/research/proof_bundle.py` 统一按 `sorted(revision_manifests.items())` 规范化排序（离线篡改检测 100% 保持严格，不削弱校验）。
+2. **`LH02` `qwen-plus` 重复失败进化崩溃修复（2 例 `planner_or_execution_failure`）**：
+   - 在 `popper/research/runtime.py` 的 `_validate_action` 中前置拦截已有终态运行记录的重复 `child_design_id` 提案，返回结构化 `duplicate_failed_evolution` / `duplicate_evolution_proposal` 与 `repair_hints`，避免触发 `child design 与既有记录冲突` 致命异常（崩溃恢复回放路径不受影响）。
+3. **验证结果（`.venv-reliability\Scripts\python.exe`）**：
+   - 6 文件收口回归套件（`test_proof_bundle_v2_and_http` / `test_living_claim_compiler` / `test_challenger_m6_probes` / `test_proof_bundle` / `test_action_space_repair` / `test_m75_discovery_unlock`）：**63 passed**（200.36s）。
+   - Tier-1 离线对抗套件（`evaluation/run_tier1_adversarial_suite.py`）：**32/32 PASS**（`ok: true`，`confirmation_leaks=0`，`unresolved_tokens=0`，`v1_v2_ok=True`，`tamper_caught=7/7`）。
+
+
 
 
 

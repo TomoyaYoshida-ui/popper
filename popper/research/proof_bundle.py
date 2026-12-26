@@ -936,7 +936,7 @@ def compile_proof_bundle(
                     sqlite_dest_path,
                     research_manifest,
                     bundled_diags,
-                    revision_manifests,
+                    dict(sorted(revision_manifests.items())),
                 )
                 live_state = _scrub_host_abs_paths(live_state)
                 _assert_safe_json_content(

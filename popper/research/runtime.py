@@ -966,7 +966,33 @@ class ResearchRuntime:
             controller = getattr(self, 'controller', None)
             adapter = getattr(self, 'adapter', None)
             if controller is not None and hasattr(controller, 'resolve_open_evolution'):
-                controller.resolve_open_evolution(action)
+                resolved = controller.resolve_open_evolution(action)
+                child_design_id = resolved.get('child_design_id') if isinstance(resolved, dict) else None
+                if store is not None and isinstance(child_design_id, str) and child_design_id:
+                    prior_runs = [
+                        r for r in (store.list('run') or [])
+                        if r.get('study_id') in {None, self.study_id}
+                        and r.get('design_id') == child_design_id
+                        and r.get('status') in {
+                            'succeeded', 'implementation_failed',
+                            'infrastructure_failed', 'cancelled',
+                        }
+                    ]
+                    if prior_runs:
+                        last_status = prior_runs[-1].get('status')
+                        if last_status == 'implementation_failed':
+                            self._reject(
+                                'Identical evolution proposal already failed execution; '
+                                'change config_overrides (e.g. select the new mode) or edit the active code path',
+                                'action',
+                                'duplicate_failed_evolution',
+                            )
+                        self._reject(
+                            'Identical evolution proposal was already evaluated; '
+                            'propose a genuinely different code_edits/config_overrides or stop_planning',
+                            'action',
+                            'duplicate_evolution_proposal',
+                        )
             elif adapter is not None and hasattr(adapter, 'validate_evolution_proposal'):
                 adapter.validate_evolution_proposal(action, parent_files={}, parent_config={})
             return
@@ -1319,6 +1345,16 @@ class ResearchRuntime:
                 'For search_replace edits, each old_text must match verbatim exactly once in the selected parent file '
                 '(check evolved_parent_code_files[parent_hypothesis_id] when evolving from H-evo-*), '
                 'and never specify both edits and replacement.'
+            )
+        if 'duplicate_failed_evolution' in rules:
+            hints.append(
+                'This exact (code_edits, config_overrides) proposal already failed previously (e.g. UnexecutedRevision). '
+                'Do NOT resubmit the same edit: pass matching config_overrides (such as {"mode": "<new_mode>"}) '
+                'or modify the currently active code path instead.'
+            )
+        if 'duplicate_evolution_proposal' in rules:
+            hints.append(
+                'This exact evolution proposal was already evaluated; propose different code_edits/config_overrides or stop_planning.'
             )
         if 'diagnostic_ref_required' in rules or 'unknown_diagnostic' in rules:
             hints.append(

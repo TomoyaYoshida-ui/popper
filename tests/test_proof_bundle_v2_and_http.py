@@ -779,3 +779,86 @@ def test_http_materialize_with_research_run_enforces_manuscript_context(tmp_path
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_proof_bundle_v2_multi_child_revisions_deterministic_regardless_of_dict_order(tmp_path):
+    """Regression for M7.5 LH01 s2: multiple child revisions of the same parent must
+    yield identical liveness_reasons order at compile_proof_bundle and verify_proof_bundle time."""
+    from popper.research.evidence_binding import compile_live_evidence_from_bundle
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    project, run_dir, _final, rev_parent = _seed_ode_study(
+        ws, run=True, confirm=False, with_extra_rev=True
+    )
+    study_id = read_json(run_dir / "research.json")["study_id"]
+    rev_store = RevisionStore(run_dir / "revisions")
+    parent_manifest = rev_store.verify(rev_parent)
+    code_rel = sorted(parent_manifest["files"])[0]
+    parent_file = run_dir / "revisions" / rev_parent / "code" / code_rel
+    parent_src = parent_file.read_text(encoding="utf-8")
+    parent_sha = file_hash(parent_file)
+    hid = parent_manifest["identity"]["hypothesis_id"]
+    did = parent_manifest["identity"]["design_id"]
+
+    # Create two distinct child revisions of the same parent revision
+    child1 = rev_store.create(
+        project,
+        hid,
+        did,
+        [CodeEdit(code_rel, parent_src + "\nCHILD_VARIANT = 1\n", parent_sha)],
+        actor="tester",
+        parent_revision_id=rev_parent,
+    )["revision_id"]
+    child2 = rev_store.create(
+        project,
+        hid,
+        did,
+        [CodeEdit(code_rel, parent_src + "\nCHILD_VARIANT = 2\n", parent_sha)],
+        actor="tester",
+        parent_revision_id=rev_parent,
+    )["revision_id"]
+    hi_rev, lo_rev = (child1, child2) if child1 > child2 else (child2, child1)
+
+    # Record lineage edges with the lexicographically larger child FIRST so BFS discovery
+    # order in compile_proof_bundle differs from sorted(files) order in verify_proof_bundle.
+    store = ResearchStore(run_dir / "research.sqlite")
+    try:
+        store.lineage.add_edge(
+            study_id=study_id,
+            source_kind="code_revision",
+            source_id=rev_parent,
+            relation="mutated_to",
+            target_kind="code_revision",
+            target_id=hi_rev,
+        )
+        store.lineage.add_edge(
+            study_id=study_id,
+            source_kind="code_revision",
+            source_id=rev_parent,
+            relation="mutated_to",
+            target_kind="code_revision",
+            target_id=lo_rev,
+        )
+    finally:
+        store.close()
+
+    # 1. Direct order-independence check on compile_live_evidence_from_bundle
+    manifest = read_json(run_dir / "research.json")
+    rev_map_forward = {r: rev_store.verify(r) for r in (rev_parent, lo_rev, hi_rev)}
+    rev_map_reverse = {r: rev_store.verify(r) for r in (hi_rev, lo_rev, rev_parent)}
+    state_fwd = compile_live_evidence_from_bundle(
+        run_dir / "research.sqlite", manifest, [], rev_map_forward
+    )
+    state_rev = compile_live_evidence_from_bundle(
+        run_dir / "research.sqlite", manifest, [], rev_map_reverse
+    )
+    assert state_fwd == state_rev
+
+    # 2. Full Proof Bundle v2 compile + offline verify must succeed
+    out_zip = tmp_path / "multi_child_v2.zip"
+    summary = compile_proof_bundle(run_dir, out_zip, format="zip", bundle_version="v2")
+    assert summary["status"] == "compiled"
+    verified = verify_proof_bundle(out_zip)
+    assert verified["ok"] is True, verified
+    assert verified["verification_level"] == VERIFICATION_LEVEL_V2
