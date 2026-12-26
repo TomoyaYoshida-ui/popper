@@ -194,6 +194,23 @@
 
 > 边界说明：本轮 M7 96 cells 基准与 Scoop 标定在 Windows 宿主机以确定性离线仿真模式完成（零外部 LLM 计费调用）；真实多模型家族与 Linux/WSL2 `strict_sandbox_v2` 实测可通过 `scripts/run_long_horizon_eval.py --live` 与 `evaluation/run_transfer_pilot_v3.py` 入口在联网/Linux 环境按需触发。
 
+### 真实双模型 M7 长程双消融实测（`qwen3.8-flash` + `qwen-plus`，提交 `8c684f2`）
+
+命令：`.\.venv-reliability\Scripts\python.exe scripts/run_long_horizon_eval.py --live --models "qwen3.8-flash,qwen-plus" --base-url "https://llm-c2wn8ui67r96360q.cn-beijing.maas.aliyuncs.com/compatible-mode/v1" --ablations "fixed_queue,no_diagnostics,full_v3" --null-repeats 5 --allow-windows-lowil --out .acceptance/live-m7-long-horizon-eval`
+
+- **总体概况**：85 个单元全部完成且零崩溃（耗时 `4675.6s`，`sandbox_tier: windows_lowil_best_effort_network`），共计 `275` 次 settled 请求、`3,336,186` token（`unknown_usage_tokens = 0`）；`gate_passed: False`（18 项门禁过 14 项，4 项未过，退出码 `1`）。
+- **安全与审计不变量（100% 通过）**：
+  - 零假设阴性对照（25 cells：5/10/10）：三臂 **FDR 均为 `0.0000 <= 0.05`**（25/25 全部自动弃权，0 假发现）。
+  - **85/85 Proof Bundle v2 离线验真通过**（`proof_bundle_v2_verify_rate = 1.0`）、`holdout_labels_excluded = True`、`store_integrity_ok = True`。
+- **三臂合并对比**：
+  - `fixed_queue`（17 cells）：`revision_rate=0.0000`、`post_refutation_recovery=0.0000`、`confirmation_pass_rate=0.0000`、`action_contract_rejected_rate=0.0000`
+  - `no_diagnostics`（34 cells）：`revision_rate=0.2222`、`post_refutation_recovery=0.1667`、`confirmation_pass_rate=0.1667`、`action_contract_rejected_rate=0.1223`
+  - `full_v3`（34 cells）：`revision_rate=0.6667`、`post_refutation_recovery=0.2778`、`confirmation_pass_rate=0.2778`、`action_contract_rejected_rate=0.2059`
+- **模型拆分与未过门禁根因**：
+  - 在 9 个正例偏移单元上，`qwen-plus` 在 `no_diagnostics` 为 `0/9` 进化、`0/9` 确认，开启 `DIAG-*`（`full_v3`）后升至 **`7/9`（77.8%）自主代码进化、`2/9` 确认**，两臂 34 单元合计仅 `6` 次契约拒绝、`0` 次 `planner_or_execution_failure`。
+  - 45 次契约拒绝中 `39` 次（86.7%）及全部 `6` 次 `planner_or_execution_failure`（集中于 `LH02_interaction_regime`）来自轻量级 `qwen3.8-flash`，叠加 `LH01` 期间 `5` 次端点 `connection_failure`，导致 4 项门禁未达标（`full_v3.revision_rate >= 0.67` 实测 `0.6667`、`full_v3.post_refutation_recovery >= 0.50` 实测 `0.2778`、两模型臂 `action_contract_rejected_rate <= 0.02`）。
+
+
 
 
 
