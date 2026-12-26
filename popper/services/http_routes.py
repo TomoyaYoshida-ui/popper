@@ -30,6 +30,34 @@ class HttpRoutesService(HostService):
             return
         if self._handle_task_context('GET', route, parts, query):
             return
+        if len(parts) == 4 and parts[:3] == ['api', 'v1', 'workbench'] and parts[3] in {
+            'overview', 'm8-literature', 'm10-swarm', 'm11-mechanism', 'm12-paper'
+        }:
+            trace_id = new_trace_id()
+            headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]
+            if not self.authorized():
+                return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Missing session token', trace_id=trace_id), extra_headers=headers)
+            try:
+                endpoint = parts[3]
+                if endpoint == 'overview':
+                    data = self.server.workbench_overview_payload()
+                elif endpoint == 'm8-literature':
+                    topic = (query.get('topic') or [None])[0]
+                    raw_limit = (query.get('limit') or ['10'])[0]
+                    try:
+                        limit = int(raw_limit)
+                    except (TypeError, ValueError):
+                        return self.send(400, api_failure(ErrorCode.INVALID_REQUEST, 'limit must be an integer', trace_id=trace_id), extra_headers=headers)
+                    data = self.server.workbench_m8_literature_payload(topic=topic, limit=limit)
+                elif endpoint == 'm10-swarm':
+                    data = self.server.workbench_m10_swarm_payload()
+                elif endpoint == 'm11-mechanism':
+                    data = self.server.workbench_m11_mechanism_payload()
+                else:
+                    data = self.server.workbench_m12_paper_payload()
+                return self.send(200, api_success(data, trace_id=trace_id), extra_headers=headers)
+            except (ProtocolError, ValueError, OSError) as error:
+                return self.send(409, api_failure(ErrorCode.INVALID_REQUEST, str(error), trace_id=trace_id), extra_headers=headers)
         if len(parts) == 5 and parts[:3] == ['api', 'v1', 'research'] and (parts[4] == 'lifecycle'):
             trace_id = new_trace_id()
             if not self.authorized():

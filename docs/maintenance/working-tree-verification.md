@@ -323,6 +323,25 @@
 | 14 文件 M8–M12 + MCP 回归套件（`test_m11_mechanism_compiler` / `test_m12_proof_carrying_paper` / `test_m11_m12_full_scientist_e2e` / `test_m10_*` / `test_m9_*` / `test_m8_*` / `test_mcp_v2_and_attach_integrations` / `test_mcp_and_attach`） | **78 passed**（**0 failed**，156.98s）。 |
 | Tier-1 离线对抗套件（`evaluation/run_tier1_adversarial_suite.py`） | **32/32 PASS**（`ok: true`，194.08s，`confirmation_leaks=0`，`unresolved_tokens=0`，`v1_v2_ok=True`，`tamper_caught=7/7`）。 |
 
+---
+
+## 2026-12-27：工作台 AI 原生三栏 Obsidian 界面重构与只读 M8–M12 API 验收
+
+**实现范围**（分支 `autopilot`，基于 `d81dc34`；`scientific_authority.py` / `scientific_execution.py` / `research.sqlite` schema 全程零改动）：
+
+- **后端只读 M8–M12 工作台 API**（`popper/services/workbench_m8_m12.py`、`http_routes.py`、`server.py`、`tests/test_workbench_m8_m12_api.py`）：
+  - 新增 5 个严格只读 `GET` 端点：`/api/v1/workbench/{overview,m8-literature,m10-swarm,m11-mechanism,m12-paper}`，统一走 `host_ok()` + `X-Popper-Token` 鉴权、SQLite `?mode=ro` 只读访问、路径包含/符号链接/重解析点拒绝与 holdout/oracle/受保护 SQLite 黑名单，支持 `POPPER_WORKBENCH_SHOWCASE_DIR` 演示挂载并在缺失制品时优雅降级（`available: false`）。
+- **前端 AI 原生三栏工作台重构**（`frontend/`）：
+  - 统一 Obsidian Slate（`cool`）默认暗色主题与 4 套 WCAG AA ≥ 4.5:1 主题、`Inter` + `JetBrains Mono` 字体与 1px 细线体系。
+  - 三区工作台架构：可折叠极简左侧 5 模式切换栏（`stream` / `literature` / `swarm` / `mechanism-paper` / `proof`）、44px `Single Authority · Holdout Sealed` 权威顶栏、居中对话与研究流（支持 `/` 斜杠命令补全）、冷静可折叠 `ToolCallCard`、精简手风琴 `LoopView`、`Cmd/Ctrl+K` 全局 `CommandPalette`、380px 上下文右侧 `InspectorDrawer`，以及原生 M8 `LiteratureGraphView`、M10 `SwarmDebateView` 与 M11–M12 `MechanismPaperView`。
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| 后端 `pytest tests/test_workbench_m8_m12_api.py tests/test_server_research.py` | **22 passed**（**0 failed**，32.43s）。 |
+| 前端全量 `cd frontend && npm test`（vitest run，含 WCAG AA 对比度测试） | **31 files / 199 tests passed**（**0 failed**，8.24s）。 |
+| 前端生产构建 `cd frontend && npm run build`（`tsc -b && vite build`） | 退出码 `0`（**0 errors**，25.81s）。 |
+
+
 
 
 

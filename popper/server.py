@@ -711,7 +711,10 @@ class Workstation(ThreadingHTTPServer):
     def __init__(self, address, project, trusted_local=False, campaign_dir=None,
                  research_runs=(), workspace_roots=(),
                  chat_base_url=None, chat_model=None, chat_llm=None,
-                 evaluation_budget_path=None):
+                 evaluation_budget_path=None, workbench_artifact_roots=()):
+        self.workbench_artifact_roots = tuple(
+            Path(root).resolve() for root in (workbench_artifact_roots or ())
+        )
         self._workspace_leases = []
         self.evaluation_budget_path = (Path(evaluation_budget_path).resolve()
                                        if evaluation_budget_path else None)
@@ -1367,6 +1370,23 @@ class Workstation(ThreadingHTTPServer):
 
     def approve_campaign(self, decision, reason='', materialize=None):
         return self._service('research').dispatch('approve_campaign', decision, reason, materialize)
+
+    def workbench_overview_payload(self):
+        return self._service('workbench_m8_m12').dispatch('workbench_overview_payload')
+
+    def workbench_m8_literature_payload(self, *, topic=None, limit=10):
+        return self._service('workbench_m8_m12').dispatch(
+            'workbench_m8_literature_payload', topic=topic, limit=limit
+        )
+
+    def workbench_m10_swarm_payload(self):
+        return self._service('workbench_m8_m12').dispatch('workbench_m10_swarm_payload')
+
+    def workbench_m11_mechanism_payload(self):
+        return self._service('workbench_m8_m12').dispatch('workbench_m11_mechanism_payload')
+
+    def workbench_m12_paper_payload(self):
+        return self._service('workbench_m8_m12').dispatch('workbench_m12_paper_payload')
 
 
 class Handler(BaseHTTPRequestHandler):

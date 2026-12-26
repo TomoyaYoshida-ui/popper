@@ -23,7 +23,7 @@ describe('Studio theme controls', () => {
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(trigger.getAttribute('aria-expanded')).toBe('false')
     expect(document.activeElement).toBe(trigger)
-    expect(localStorage.getItem('theme')).toBe('bright')
+    expect(localStorage.getItem('theme')).toBe('cool')
   })
   it('uses hidden SVGs, keeping actions named by their visible labels', () => {
     const { container } = render(<button><WorkbenchIcon kind="files" />打开文件</button>)
