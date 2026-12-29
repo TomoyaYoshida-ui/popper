@@ -8,26 +8,33 @@
 
 ## 核心架构与 Agent 设计
 
-Popper 采用**「单科学权威内核 + 分层 Agent 编排 + 协议级门禁」**架构，避免将科研推理、代码执行与计分权威揉成不可审计的黑盒：
+Popper 采用 **单科学权威内核 + 分层 Agent 编排 + 协议级门禁** 架构，避免将科研推理、代码执行与计分权威揉成不可审计的黑盒：
 
-```text
-React / Electron Studio  │  Python CLI  │  External Coding Agents (via stdio MCP)
-                         ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  Agent 编排层（Orchestrator / Campaign / Swarm）                              │
-│  · LangGraph + Pydantic-AI 状态图编排（dev / freeze / confirm / scoop）       │
-│  · 多角色协作：Proposer / Reviewer / Swarm Debate / Agent 执行反馈循环        │
-│  · 有界上下文与记忆：run_dir/memory、resume_checkpoint、LIT / SCOOP / FT 摘录 │
-└───────────────────────────────┬──────────────────────────────────────────────┘
-                                │ 强制经由 planning_protocol=research-runtime/v1
-                                ▼
-┌──────────────────────────────────────────────────────────────────────────────┐
-│  单科学权威内核（ResearchController + ResearchRuntime + Scientific Authority）│
-│  · 确认集加密密封（cryptography）且仅允许打开一次，零保留集标签泄漏           │
-│  · 独立评估器输出 supported / refuted / inconclusive，模型禁止写入分数        │
-│  · 执行隔离：--trusted-local / --sandbox 双执行模式                           │
-│  · 门禁与验真：数字结论门禁、稿件 claim/ev/ref 门禁、离线 Proof Bundle 验真    │
-└──────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph UI["交互与外部接入层"]
+        direction LR
+        A1["React / Electron Studio"]
+        A2["Python CLI"]
+        A3["External Coding Agents (stdio MCP)"]
+    end
+
+    subgraph ORCH["Agent 编排层 (Orchestrator / Campaign / Swarm)"]
+        direction LR
+        B1["LangGraph + Pydantic-AI 状态图编排<br/>dev / freeze / confirm / scoop"]
+        B2["多角色协作<br/>Proposer / Reviewer / Swarm Debate"]
+        B3["有界上下文与记忆<br/>run_dir/memory · LIT / SCOOP / FT"]
+    end
+
+    subgraph CORE["单科学权威内核 (ResearchController + ResearchRuntime)"]
+        direction LR
+        C1["确认集加密密封<br/>cryptography · 仅打开一次"]
+        C2["独立评估器三态裁定<br/>supported / refuted / inconclusive"]
+        C3["执行隔离与门禁验真<br/>trusted-local / sandbox · Proof Bundle"]
+    end
+
+    UI --> ORCH
+    ORCH -->|"强制经由 planning_protocol=research-runtime/v1"| CORE
 ```
 
 ### 关键能力模块
