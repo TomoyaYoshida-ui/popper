@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 650" width="1160" height="650" role="img" aria-label="Popper System Architecture">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+    <filter id="shadow" x="-2%" y="-4%" width="104%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+    <linearGradient id="gateGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#FFFBEB"/>
+      <stop offset="100%" stop-color="#FEF3C7"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94A3B8"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect x="4" y="4" width="1152" height="642" rx="16" fill="url(#bgGrad)" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Header Title Bar -->
+  <text x="44" y="46" class="font" font-size="22" font-weight="800" fill="#0D9488">Popper</text>
+  <text x="128" y="46" class="font" font-size="20" font-weight="700" fill="#0F172A">分层 Agent 与单科学权威架构</text>
+  <rect x="758" y="24" width="358" height="28" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1"/>
+  <text x="937" y="42" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#475569">Local-First · Anti-Hallucination · Single Authority</text>
+
+  <!-- ==================== LAYER 1: 交互与外部接入层 ==================== -->
+  <!-- Card 1: React / Electron Studio -->
+  <g filter="url(#shadow)">
+    <rect x="44" y="72" width="344" height="86" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+    <rect x="44" y="72" width="5" height="86" rx="2.5" fill="#0284C7"/>
+    <rect x="64" y="84" width="64" height="20" rx="10" fill="#E0F2FE"/>
+    <text x="96" y="98" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#0369A1">DESKTOP</text>
+    <text x="138" y="99" class="font" font-size="14.5" font-weight="700" fill="#0F172A">React / Electron Studio</text>
+    <text x="64" y="124" class="font" font-size="12" fill="#475569">三栏科研工作台 · 实验演化 DAG · Monaco 编辑</text>
+    <text x="64" y="143" class="font" font-size="12" fill="#64748B">FastAPI + SSE 实时推理流 · 沙箱化桌面壳</text>
+  </g>
+
+  <!-- Card 2: Python CLI -->
+  <g filter="url(#shadow)">
+    <rect x="408" y="72" width="344" height="86" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+    <rect x="408" y="72" width="5" height="86" rx="2.5" fill="#4F46E5"/>
+    <rect x="428" y="84" width="44" height="20" rx="10" fill="#EEF2FF"/>
+    <text x="450" y="98" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#4338CA">CLI</text>
+    <text x="482" y="99" class="font" font-size="14.5" font-weight="700" fill="#0F172A">Python CLI (popper)</text>
+    <text x="428" y="124" class="mono" font-size="11.5" fill="#475569">demo smoke · research · campaign · bundle</text>
+    <text x="428" y="143" class="font" font-size="12" fill="#64748B">离线冒烟验证 · 标准 wheel / sdist 打包交付</text>
+  </g>
+
+  <!-- Card 3: External Coding Agents (MCP) -->
+  <g filter="url(#shadow)">
+    <rect x="772" y="72" width="344" height="86" rx="12" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+    <rect x="772" y="72" width="5" height="86" rx="2.5" fill="#059669"/>
+    <rect x="792" y="84" width="48" height="20" rx="10" fill="#D1FAE5"/>
+    <text x="816" y="98" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#047857">MCP</text>
+    <text x="850" y="99" class="font" font-size="14.5" font-weight="700" fill="#0F172A">External Coding Agents</text>
+    <text x="792" y="124" class="font" font-size="12" fill="#475569">零依赖 stdio JSON-RPC 2.0 MCP 服务端</text>
+    <text x="792" y="143" class="font" font-size="12" fill="#64748B">协议级路径限制 · 阻断读取原始保留集与越权写分</text>
+  </g>
+
+  <!-- Connectors Layer 1 -> Layer 2 -->
+  <line x1="216" y1="158" x2="216" y2="188" stroke="#94A3B8" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <line x1="580" y1="158" x2="580" y2="188" stroke="#94A3B8" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <line x1="944" y1="158" x2="944" y2="188" stroke="#94A3B8" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- ==================== LAYER 2: AGENT 编排层 ==================== -->
+  <g filter="url(#shadow)">
+    <rect x="44" y="194" width="1072" height="134" rx="12" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.2"/>
+    <rect x="44" y="194" width="6" height="134" rx="3" fill="#7C3AED"/>
+    <text x="68" y="220" class="font" font-size="15.5" font-weight="800" fill="#5B21B6">Agent 编排层</text>
+    <text x="174" y="220" class="mono" font-size="12" fill="#64748B">Orchestrator · Campaign · Swarm · LangGraph + Pydantic-AI</text>
+
+    <!-- Subcard 2.1 -->
+    <rect x="68" y="234" width="330" height="78" rx="9" fill="#F5F3FF" stroke="#E9D5FF" stroke-width="1"/>
+    <text x="84" y="256" class="font" font-size="13.5" font-weight="700" fill="#5B21B6">Campaign 状态图编排</text>
+    <text x="84" y="277" class="mono" font-size="11.5" fill="#475569">dev → freeze → confirm · scoop</text>
+    <text x="84" y="297" class="font" font-size="12" fill="#64748B">SQLite Checkpoint 断点续跑，跳过≠完成</text>
+
+    <!-- Subcard 2.2 -->
+    <rect x="416" y="234" width="330" height="78" rx="9" fill="#F5F3FF" stroke="#E9D5FF" stroke-width="1"/>
+    <text x="432" y="256" class="font" font-size="13.5" font-weight="700" fill="#5B21B6">多角色协作与 Swarm Debate</text>
+    <text x="432" y="277" class="mono" font-size="11.5" fill="#475569">Proposer · Reviewer · Swarm · Feedback</text>
+    <text x="432" y="297" class="font" font-size="12" fill="#64748B">假设生成、代码变体与多视角评审反馈闭环</text>
+
+    <!-- Subcard 2.3 -->
+    <rect x="764" y="234" width="330" height="78" rx="9" fill="#F5F3FF" stroke="#E9D5FF" stroke-width="1"/>
+    <text x="780" y="256" class="font" font-size="13.5" font-weight="700" fill="#5B21B6">有界上下文与反幻觉记忆</text>
+    <text x="780" y="277" class="mono" font-size="11.5" fill="#475569">LIT-* · SCOOP-* · FT-* · MEM-*</text>
+    <text x="780" y="297" class="font" font-size="12" fill="#64748B">可引用契约校验 + unverified_session_notes</text>
+  </g>
+
+  <!-- ==================== PROTOCOL GATE ==================== -->
+  <line x1="580" y1="328" x2="580" y2="342" stroke="#0D9488" stroke-width="2"/>
+  <rect x="296" y="340" width="568" height="28" rx="14" fill="url(#gateGrad)" stroke="#F59E0B" stroke-width="1.2"/>
+  <text x="580" y="358" text-anchor="middle" class="font" font-size="12.5" font-weight="700" fill="#92400E">强制授权闸口：planning_protocol=research-runtime/v1（严禁 Agent 绕过单科学权威）</text>
+  <line x1="580" y1="368" x2="580" y2="383" stroke="#0D9488" stroke-width="2" marker-end="url(#arrowTeal)"/>
+
+  <!-- ==================== LAYER 3: 单科学权威内核 ==================== -->
+  <g filter="url(#shadow)">
+    <rect x="44" y="389" width="1072" height="138" rx="12" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.3"/>
+    <rect x="44" y="389" width="6" height="138" rx="3" fill="#0D9488"/>
+    <text x="68" y="416" class="font" font-size="15.5" font-weight="800" fill="#0F766E">单科学权威内核</text>
+    <text x="192" y="416" class="mono" font-size="12" fill="#64748B">ResearchController · ResearchRuntime · Scientific Authority（模型绝不能修改分数）</text>
+
+    <!-- Subcard 3.1 -->
+    <rect x="68" y="430" width="330" height="82" rx="9" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
+    <text x="84" y="452" class="font" font-size="13.5" font-weight="700" fill="#0F766E">1. 加密密封与零泄漏</text>
+    <text x="84" y="473" class="font" font-size="12" fill="#334155">先登记可证伪预测，cryptography 密封确认集</text>
+    <text x="84" y="493" class="font" font-size="12" fill="#64748B">确认集仅允许打开一次，严禁泄漏保留集标签</text>
+
+    <!-- Subcard 3.2 -->
+    <rect x="416" y="430" width="330" height="82" rx="9" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
+    <text x="432" y="452" class="font" font-size="13.5" font-weight="700" fill="#0F766E">2. 独立评估器三态裁定</text>
+    <text x="432" y="473" class="mono" font-size="11.5" fill="#0F766E">supported / refuted / inconclusive</text>
+    <text x="432" y="493" class="font" font-size="12" fill="#64748B">评估发布经授权闸执行，架构级隔离模型改分</text>
+
+    <!-- Subcard 3.3 -->
+    <rect x="764" y="430" width="330" height="82" rx="9" fill="#F0FDFA" stroke="#99F6E4" stroke-width="1"/>
+    <text x="780" y="452" class="font" font-size="13.5" font-weight="700" fill="#0F766E">3. 门禁校验与 Proof Bundle</text>
+    <text x="780" y="473" class="font" font-size="12" fill="#334155">聊天数字门禁 · 稿件 [[claim/ev/ref]] 门禁</text>
+    <text x="780" y="493" class="font" font-size="12" fill="#64748B">可移植 Proof Bundle 导出与 Ed25519 离线验真</text>
+  </g>
+
+  <!-- ==================== LAYER 4: 执行隔离与存储底座 ==================== -->
+  <g filter="url(#shadow)">
+    <rect x="44" y="548" width="1072" height="72" rx="12" fill="#0F172A"/>
+    <text x="70" y="589" class="font" font-size="14.5" font-weight="700" fill="#FFFFFF">执行与存储底座</text>
+
+    <rect x="206" y="566" width="212" height="36" rx="8" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+    <text x="312" y="589" text-anchor="middle" class="font" font-size="12.5" fill="#E2E8F0">SQLite 事件链与不可变快照</text>
+
+    <rect x="434" y="566" width="224" height="36" rx="8" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+    <text x="546" y="589" text-anchor="middle" class="mono" font-size="11.5" fill="#38BDF8">--trusted-local / --sandbox</text>
+
+    <rect x="674" y="566" width="198" height="36" rx="8" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+    <text x="773" y="589" text-anchor="middle" class="font" font-size="12.5" fill="#E2E8F0">多源异构数据接入与核验</text>
+
+    <rect x="888" y="566" width="206" height="36" rx="8" fill="#1E293B" stroke="#334155" stroke-width="1"/>
+    <text x="991" y="589" text-anchor="middle" class="font" font-size="12.5" fill="#5EEAD4">200+ pytest 自动化验收</text>
+  </g>
+</svg>

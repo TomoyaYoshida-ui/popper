@@ -10,32 +10,7 @@
 
 Popper 采用 **单科学权威内核 + 分层 Agent 编排 + 协议级门禁** 架构，避免将科研推理、代码执行与计分权威揉成不可审计的黑盒：
 
-```mermaid
-flowchart TB
-    subgraph UI["交互与外部接入层"]
-        direction LR
-        A1["React / Electron Studio"]
-        A2["Python CLI"]
-        A3["External Coding Agents (stdio MCP)"]
-    end
-
-    subgraph ORCH["Agent 编排层 (Orchestrator / Campaign / Swarm)"]
-        direction LR
-        B1["LangGraph + Pydantic-AI 状态图编排<br/>dev / freeze / confirm / scoop"]
-        B2["多角色协作<br/>Proposer / Reviewer / Swarm Debate"]
-        B3["有界上下文与记忆<br/>run_dir/memory · LIT / SCOOP / FT"]
-    end
-
-    subgraph CORE["单科学权威内核 (ResearchController + ResearchRuntime)"]
-        direction LR
-        C1["确认集加密密封<br/>cryptography · 仅打开一次"]
-        C2["独立评估器三态裁定<br/>supported / refuted / inconclusive"]
-        C3["执行隔离与门禁验真<br/>trusted-local / sandbox · Proof Bundle"]
-    end
-
-    UI --> ORCH
-    ORCH -->|"强制经由 planning_protocol=research-runtime/v1"| CORE
-```
+![Popper Architecture](docs/assets/architecture.svg)
 
 ### 关键能力模块
 
