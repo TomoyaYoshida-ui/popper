@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type {
   StudioActionKind,
   StudioArtifacts,
@@ -25,7 +25,7 @@ import type {
   ResearchCharter,
 } from '../apiWorkbench'
 import type { InspectorItem } from '../workbench'
-import { ExperimentCharts } from './ExperimentCharts'
+import { ExperimentCharts, formatSciUnicode } from './ExperimentCharts'
 
 export type StudioArtifactCanvasProps = {
   artifacts: StudioArtifacts | null | undefined
@@ -72,23 +72,62 @@ const SCIENTIST_TABS: Array<{ id: StudioArtifactTab; label: string }> = [
 ]
 
 const TEST_CLASSES = [
-  { kind: 'negative_control', label: '负对照实验' },
+  { kind: 'negative_control', label: '阴性对照' },
   { kind: 'targeted_ablation', label: '定向消融' },
   { kind: 'invariance_perturbation', label: '不变性扰动' },
   { kind: 'formal_invariant_check', label: '形式守恒校验' },
 ] as const
 
-const INLINE_TOKEN_RE = /(\[\[(?:ev|ref):[^\]]+\]\]|\*\*[^*\n]+\*\*|`[^`\n]+`)/g
-
-function formatMetricDelta(value?: number | null): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return '—'
-  const abs = Math.abs(value)
-  if (abs === 0) return '0'
-  if (abs < 1e-3 || abs >= 1e5) return value.toExponential(3)
-  return value.toFixed(4)
+const STATUS_LABELS_ZH: Record<string, string> = {
+  proposed_unregistered: '待预登记草案',
+  approved_for_dev: '已批准开发实验',
+  accept_verified: '红队审稿通过',
+  major_revision: '需重大修订',
+  reject: '红队拒稿',
+  mechanistically_corroborated_within_tested_interventions: '测试干预内机理获实证',
+  corroborated: '测试干预内机理获实证',
+  supported: '实验支持',
+  refuted: '已证伪',
+  confounded: '受混杂因子影响',
+  inconclusive: '结论未定',
+  empirical_conflict: '实证分歧',
+  scope_mismatch: '适用范围分歧',
+  unresolved_contradiction: '未决矛盾',
+  unchallenged_limitation: '未验证局限',
+  negative_control: '阴性对照',
+  targeted_ablation: '定向消融',
+  invariance_perturbation: '不变性扰动',
+  formal_invariant_check: '形式守恒校验',
+  ablation: '定向消融补充',
+  citation_grounding: '引文溯源核验',
+  scope_revision: '边界表述修订',
+  blocking: '阻断项',
+  major: '重要意见',
+  minor: '次要建议',
 }
 
-function wrapSvgLabel(label: string, maxChars = 26, maxLines = 3): string[] {
+function humanizeStatus(raw?: string | null, fallback = '—'): string {
+  if (!raw) return fallback
+  return STATUS_LABELS_ZH[raw] ?? STATUS_LABELS_ZH[raw.toLowerCase()] ?? raw
+}
+
+function formatMathLabel(text: string): string {
+  return text
+    .replace(/\|Delta H\(t\)\|\s*<=\s*1e-3/g, '|ΔH(t)| ≤ 10⁻³')
+    .replace(/\|Delta H\|\s*<=\s*1e-3/g, '|ΔH| ≤ 10⁻³')
+    .replace(/Delta H/g, 'ΔH')
+    .replace(/O\(dt\^5\)/g, 'O(Δt⁵)')
+    .replace(/det\(J\)=1/g, 'det(J) = 1')
+    .replace(/\|det\(J\)\s*-\s*1\|\s*<=\s*1e-6/g, '|det(J) − 1| ≤ 10⁻⁶')
+    .replace(/<=\s*/g, '≤ ')
+    .replace(/>=\s*/g, '≥ ')
+}
+
+const INLINE_TOKEN_RE = /(\[\[(?:ev|ref):[^\]]+\]\]|\*\*[^*\n]+\*\*|`[^`\n]+`)/g
+const REF_ITEM_RE = /^`([^`]+)`:\s*`ft_id=([^`]+)`(?:,\s*`claim_id=([^`]+)`)?(?:,\s*`span_sha256=([^`]+)`)?\s*[—-]\s*"?(.+?)"?$/
+const LATEX_TOKEN_RE = /(%.*$|\\[a-zA-Z@]+\*?|(?<!\\)\{[^{}\n]*\}|(?<!\\)\[[^[\]\n]*\]|\$[^$\n]+\$)/g
+
+function wrapSvgLabel(label: string, maxChars = 24, maxLines = 3): string[] {
   const words = label.trim().split(/\s+/).filter(Boolean)
   if (words.length === 0) return ['']
   const lines: string[] = []
@@ -116,10 +155,10 @@ function wrapSvgLabel(label: string, maxChars = 26, maxLines = 3): string[] {
 }
 
 function nodeStrokeColor(role: string): string {
-  if (role === 'intervention') return 'var(--accent)'
-  if (role === 'mediator') return 'var(--ok)'
-  if (role === 'confounder') return 'var(--warn)'
-  return 'var(--fg)'
+  if (role === 'intervention') return '#60a5fa'
+  if (role === 'mediator') return '#34d399'
+  if (role === 'confounder') return '#f59e0b'
+  return '#e2e8f0'
 }
 
 function roleLabelZh(role: string): string {
@@ -140,22 +179,22 @@ function edgeSignSymbol(sign: string): string {
 function verdictMeta(status?: string | null): { label: string; tone: 'ok' | 'warn' | 'bad' } {
   const s = (status ?? '').toLowerCase()
   if (s.includes('corroborated') || s === 'supported') {
-    return { label: '机理已证实（限于已测干预）', tone: 'ok' }
+    return { label: humanizeStatus(status, '测试干预内机理获实证'), tone: 'ok' }
   }
   if (s.includes('refuted')) {
-    return { label: '机理已证伪', tone: 'bad' }
+    return { label: humanizeStatus(status, '机理已证伪'), tone: 'bad' }
   }
   if (s.includes('confound')) {
-    return { label: '受混杂因子影响', tone: 'warn' }
+    return { label: humanizeStatus(status, '受混杂因子影响'), tone: 'warn' }
   }
-  return { label: status || '待判定', tone: 'warn' }
+  return { label: humanizeStatus(status, '待判定'), tone: 'warn' }
 }
 
-function peerDecisionLabel(decision?: string | null): { label: string; tone: 'ok' | 'warn' | 'bad' } {
-  if (decision === 'accept_verified') return { label: '红队审稿通过 (accept_verified)', tone: 'ok' }
-  if (decision === 'reject') return { label: '红队拒稿 (reject)', tone: 'bad' }
-  if (decision === 'major_revision') return { label: '需重大修订 (major_revision)', tone: 'warn' }
-  return { label: decision || '待审稿', tone: 'warn' }
+function peerDecisionMeta(decision?: string | null): { label: string; tone: 'ok' | 'warn' | 'bad' } {
+  if (decision === 'accept_verified') return { label: '红队审稿通过', tone: 'ok' }
+  if (decision === 'reject') return { label: '红队拒稿', tone: 'bad' }
+  if (decision === 'major_revision') return { label: '需重大修订', tone: 'warn' }
+  return { label: humanizeStatus(decision, '待审稿'), tone: 'warn' }
 }
 
 function computeDagLayout(nodes: MechanismNode[]) {
@@ -172,19 +211,19 @@ function computeDagLayout(nodes: MechanismNode[]) {
   }
   colBuckets[1].sort((a, b) => (a.role === 'confounder' ? 1 : 0) - (b.role === 'confounder' ? 1 : 0))
 
-  const nodeWidth = 224
-  const nodeHeight = 76
-  const colX = [16, 280, 544]
-  const rowGap = 22
+  const nodeWidth = 232
+  const nodeHeight = 82
+  const colX = [24, 304, 584]
+  const rowGap = 28
   const maxRows = Math.max(1, colBuckets[0].length, colBuckets[1].length, colBuckets[2].length)
-  const svgHeight = Math.max(210, maxRows * (nodeHeight + rowGap) + 32)
-  const svgWidth = 784
+  const svgHeight = Math.max(248, maxRows * (nodeHeight + rowGap) + 32)
+  const svgWidth = 840
 
   const positioned = new Map<string, { node: MechanismNode; x: number; y: number; cx: number; cy: number }>()
   for (const colIdx of [0, 1, 2]) {
     const bucket = colBuckets[colIdx]
     const totalH = bucket.length * nodeHeight + Math.max(0, bucket.length - 1) * rowGap
-    const startY = Math.max(16, (svgHeight - totalH) / 2)
+    const startY = Math.max(18, (svgHeight - totalH) / 2)
     bucket.forEach((node, idx) => {
       const x = colX[colIdx]
       const y = startY + idx * (nodeHeight + rowGap)
@@ -267,9 +306,10 @@ function renderInlineProofText(
       )
     }
     if (seg.startsWith('`') && seg.endsWith('`') && seg.length > 2) {
+      const innerCode = seg.slice(1, -1)
       return (
         <code key={`c-${idx}`} style={styles.inlineCode}>
-          {seg.slice(1, -1)}
+          {STATUS_LABELS_ZH[innerCode] ?? innerCode}
         </code>
       )
     }
@@ -277,12 +317,14 @@ function renderInlineProofText(
       const inner = seg.slice(6, -2)
       const [citeKey, ftId, spanPrefix] = inner.split('|')
       const bound = citationsByKey.get(citeKey)
+      const shortKey = citeKey.replace(/[a-z]+$/, '').length >= 4 ? citeKey : citeKey
       return (
         <button
           key={`ref-${idx}`}
           type="button"
-          style={styles.refPill}
-          title={bound ? `${bound.ft_id} · ${bound.span_sha256}` : inner}
+          style={styles.refSuperPill}
+          aria-label={`引文 ${citeKey}`}
+          title={bound ? `${citeKey} · ${bound.verbatim_excerpt}` : citeKey}
           onClick={() =>
             onInspect?.({
               kind: 'citation',
@@ -297,7 +339,7 @@ function renderInlineProofText(
             })
           }
         >
-          [{citeKey}]
+          引文·{shortKey}
         </button>
       )
     }
@@ -313,8 +355,9 @@ function renderInlineProofText(
         <button
           key={`ev-${idx}`}
           type="button"
-          style={styles.evPill}
-          title={bound ? `${bound.label} (${bound.observation_id})` : inner}
+          style={styles.evSuperPill}
+          aria-label={`数据溯源 ${metricId}`}
+          title={bound ? `${bound.label} (${formatSciUnicode(bound.value)} ${bound.unit})` : metricId}
           onClick={() =>
             onInspect?.({
               kind: 'obs',
@@ -329,7 +372,7 @@ function renderInlineProofText(
             })
           }
         >
-          {bound?.label ? `${metricId}` : `ev:${metricId}`}
+          数据
         </button>
       )
     }
@@ -423,15 +466,56 @@ function renderProofMarkdown(
         items.push(lines[i].trim().slice(2))
         i += 1
       }
-      blocks.push(
-        <ul key={`ul-${i}`} style={styles.paperUl}>
-          {items.map((item, idx) => (
-            <li key={idx} style={styles.paperLi}>
-              {renderInlineProofText(item, citationsByKey, metricsById, verificationOk, onInspect)}
-            </li>
-          ))}
-        </ul>,
-      )
+      const isStructuredRefList = items.every((item) => REF_ITEM_RE.test(item))
+      if (isStructuredRefList) {
+        blocks.push(
+          <div key={`refs-${i}`} style={styles.refCardList}>
+            {items.map((item, idx) => {
+              const m = item.match(REF_ITEM_RE)!
+              const [, citeKey, ftId, claimId, spanSha, excerpt] = m
+              const bound = citationsByKey.get(citeKey)
+              return (
+                <div key={idx} style={styles.refCard}>
+                  <div style={styles.refCardHead}>
+                    <strong style={styles.refKey}>{citeKey}</strong>
+                    <button
+                      type="button"
+                      style={styles.refSuperPill}
+                      title={`${ftId}${spanSha ? ` · ${spanSha}` : ''}`}
+                      onClick={() =>
+                        onInspect?.({
+                          kind: 'citation',
+                          id: bound?.ft_id || ftId,
+                          title: citeKey,
+                          paperId: citeKey,
+                          source: claimId ? `claim:${claimId}` : 'paper-manifest',
+                          quote: bound?.verbatim_excerpt ?? excerpt,
+                          spanSha256: bound?.span_sha256 ?? spanSha ?? null,
+                          verifiedFulltext: true,
+                          raw: bound ?? { cite_key: citeKey, ft_id: ftId, span_sha256: spanSha },
+                        })
+                      }
+                    >
+                      原文定位
+                    </button>
+                  </div>
+                  <p style={styles.refExcerpt}>“{excerpt}”</p>
+                </div>
+              )
+            })}
+          </div>,
+        )
+      } else {
+        blocks.push(
+          <ul key={`ul-${i}`} style={styles.paperUl}>
+            {items.map((item, idx) => (
+              <li key={idx} style={styles.paperLi}>
+                {renderInlineProofText(item, citationsByKey, metricsById, verificationOk, onInspect)}
+              </li>
+            ))}
+          </ul>,
+        )
+      }
       continue
     }
     blocks.push(
@@ -442,6 +526,43 @@ function renderProofMarkdown(
     i += 1
   }
   return blocks
+}
+
+function highlightLatexLine(line: string): ReactNode[] {
+  const parts = line.split(LATEX_TOKEN_RE)
+  return parts.map((part, idx) => {
+    if (!part) return null
+    if (part.startsWith('%')) {
+      return <span key={idx} style={styles.texComment}>{part}</span>
+    }
+    if (part.startsWith('\\')) {
+      return <span key={idx} style={styles.texCommand}>{part}</span>
+    }
+    if (part.startsWith('{') && part.endsWith('}')) {
+      return <span key={idx} style={styles.texArg}>{part}</span>
+    }
+    if (part.startsWith('[') && part.endsWith(']')) {
+      return <span key={idx} style={styles.texOpt}>{part}</span>
+    }
+    if (part.startsWith('$') && part.endsWith('$')) {
+      return <span key={idx} style={styles.texMath}>{part}</span>
+    }
+    return <Fragment key={idx}>{part}</Fragment>
+  })
+}
+
+function HighlightedLatexViewer({ source }: { source: string }) {
+  const lines = source.split(/\r?\n/)
+  return (
+    <div style={styles.latexWrap} role="region" aria-label="LaTeX 源码预览" data-testid="latex-syntax-viewer">
+      {lines.map((line, idx) => (
+        <div key={idx} style={styles.latexRow}>
+          <span style={styles.latexLineNum}>{idx + 1}</span>
+          <code style={styles.latexLineCode}>{line ? highlightLatexLine(line) : ' '}</code>
+        </div>
+      ))}
+    </div>
+  )
 }
 
 export function StudioArtifactCanvas({
@@ -455,6 +576,13 @@ export function StudioArtifactCanvas({
   busyAction = false,
 }: StudioArtifactCanvasProps) {
   const [paperFormat, setPaperFormat] = useState<'markdown' | 'latex'>('markdown')
+  const bodyRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0
+    }
+  }, [activeTab])
 
   const lit = (artifacts?.literature ?? null) as LiteratureBundle | null
   const charter = (artifacts?.charter ?? lit?.charter ?? null) as ResearchCharter | null
@@ -577,13 +705,13 @@ export function StudioArtifactCanvas({
             <div style={styles.cardHead}>
               <h3 style={styles.cardTitle}>预注册研究章程</h3>
               <div style={styles.inlineGroup}>
-                <span style={styles.warnPill}>{charter.status || 'proposed_unregistered'}</span>
+                <span style={styles.warnPill}>{humanizeStatus(charter.status, '待预登记草案')}</span>
                 <span style={styles.neutralPill}>
                   {charter.execution_ready ? '已就绪' : '待批准后执行'}
                 </span>
               </div>
             </div>
-            <div style={styles.charterName}>{charter.title}</div>
+            <div style={styles.charterName}>{charter.title || '未命名研究章程'}</div>
             <p style={styles.prose}>{charter.research_question}</p>
             {charter.hypotheses && charter.hypotheses.length > 0 && (
               <div style={styles.stackTight}>
@@ -615,7 +743,7 @@ export function StudioArtifactCanvas({
                 return (
                   <div key={edge.contradiction_id} style={styles.subCard}>
                     <div style={styles.cardHead}>
-                      <span style={styles.neutralPill}>{edge.contradiction_type}</span>
+                      <span style={styles.neutralPill}>{humanizeStatus(edge.contradiction_type)}</span>
                       <span style={edge.verified_both_grounded ? styles.okPill : styles.warnPill}>
                         {edge.verified_both_grounded ? '双方原文已核验' : '待核验'}
                       </span>
@@ -631,7 +759,7 @@ export function StudioArtifactCanvas({
                             onClick={() => inspectClaim(c)}
                           >
                             <span style={styles.quoteMeta}>
-                              观点 {idx === 0 ? 'A' : 'B'} · {c.ft_id ?? c.paper_id}
+                              观点 {idx === 0 ? 'A' : 'B'} · {c.paper_id}
                             </span>
                             <span style={styles.quoteSnippet}>“{c.quote}”</span>
                           </button>
@@ -667,13 +795,11 @@ export function StudioArtifactCanvas({
                     <div style={styles.inlineGroup}>
                       {p.year != null && <span style={styles.mutedSmall}>{p.year}</span>}
                       {p.arxiv_id && <code style={styles.monoMuted}>arXiv:{p.arxiv_id}</code>}
-                      <span style={styles.mutedSmall}>
-                        {count} 条可验证主张
-                      </span>
+                      <span style={styles.mutedSmall}>{count} 条可验证主张</span>
                       {p.ft_id && (
                         <button
                           type="button"
-                          style={styles.refPill}
+                          style={styles.refSuperPill}
                           onClick={() => {
                             const firstClaim = claims.find((c) => c.paper_id === p.paper_id && c.grounded)
                             if (firstClaim) inspectClaim(firstClaim)
@@ -727,7 +853,7 @@ export function StudioArtifactCanvas({
         {/* Verdict Summary */}
         <div style={styles.card}>
           <div style={styles.cardHead}>
-            <h3 style={styles.cardTitle}>{program.title}</h3>
+            <h3 style={styles.cardTitle}>{formatMathLabel(program.title || '因果机理检验程序')}</h3>
             <span
               data-testid="canvas-mechanism-verdict"
               style={vMeta.tone === 'ok' ? styles.okPill : vMeta.tone === 'bad' ? styles.badPill : styles.warnPill}
@@ -741,7 +867,7 @@ export function StudioArtifactCanvas({
               {vMeta.label}
             </span>
           </div>
-          <p style={styles.prose}>{program.claim_statement}</p>
+          <p style={styles.prose}>{formatMathLabel(program.claim_statement || '')}</p>
           {verdict?.reasons && verdict.reasons.length > 0 && (
             <p style={styles.mutedSmall}>{verdict.reasons.join(' ')}</p>
           )}
@@ -784,9 +910,9 @@ export function StudioArtifactCanvas({
           <div style={styles.svgWrap}>
             <svg
               role="img"
-              aria-label={`因果机制图谱 ${program.title}`}
+              aria-label={`因果机制图谱 ${program.title || ''}`}
               viewBox={`0 0 ${dagLayout.svgWidth} ${dagLayout.svgHeight}`}
-              style={styles.svg}
+              style={styles.dagSvg}
             >
               <defs>
                 <marker
@@ -802,13 +928,13 @@ export function StudioArtifactCanvas({
                 </marker>
               </defs>
 
-              {program.edges.map((edge, idx) => {
+              {(program.edges ?? []).map((edge, idx) => {
                 const src = dagLayout.positioned.get(edge.source)
                 const dst = dagLayout.positioned.get(edge.target)
                 if (!src || !dst) return null
                 const x1 = src.x + dagLayout.nodeWidth
                 const y1 = src.cy
-                const x2 = dst.x - 4
+                const x2 = dst.x - 5
                 const y2 = dst.cy
                 const midX = (x1 + x2) / 2
                 const midY = (y1 + y2) / 2
@@ -820,7 +946,7 @@ export function StudioArtifactCanvas({
                       x2={x2}
                       y2={y2}
                       stroke="var(--muted)"
-                      strokeWidth="1.25"
+                      strokeWidth="1.4"
                       strokeDasharray={edge.sign === 'nonlinear' ? '4 3' : undefined}
                       markerEnd="url(#studio-dag-arrow)"
                     />
@@ -848,27 +974,28 @@ export function StudioArtifactCanvas({
                 )
               })}
 
-              {program.nodes.map((node) => {
+              {(program.nodes ?? []).map((node) => {
                 const pos = dagLayout.positioned.get(node.node_id)
                 if (!pos) return null
                 const stroke = nodeStrokeColor(node.role)
-                const lines = wrapSvgLabel(node.label, 26, 3)
+                const prettyLabel = formatMathLabel(node.label)
+                const lines = wrapSvgLabel(prettyLabel, 24, 3)
                 return (
                   <g
                     key={node.node_id}
                     role="button"
                     tabIndex={0}
-                    aria-label={`${roleLabelZh(node.role)}: ${node.label}`}
+                    aria-label={`${roleLabelZh(node.role)}: ${prettyLabel}`}
                     style={{ cursor: 'pointer' }}
                     onClick={() =>
                       onInspect?.({
                         kind: 'mechanism',
                         id: node.node_id,
-                        title: node.label,
-                        nodeRole: node.role,
-                        verdictStatus: verdict?.mechanism_status ?? null,
+                        title: prettyLabel,
+                        nodeRole: roleLabelZh(node.role),
+                        verdictStatus: vMeta.label,
                         verdictSha256: verdict?.verdict_sha256 ?? null,
-                        description: program.edges
+                        description: (program.edges ?? [])
                           .filter((e) => e.source === node.node_id || e.target === node.node_id)
                           .map((e) => `${e.source} → ${e.target}: ${e.description ?? e.sign}`)
                           .join('\n'),
@@ -881,16 +1008,16 @@ export function StudioArtifactCanvas({
                       y={pos.y}
                       width={dagLayout.nodeWidth}
                       height={dagLayout.nodeHeight}
-                      rx={8}
+                      rx={9}
                       fill="var(--card)"
                       stroke={stroke}
-                      strokeWidth="1.25"
+                      strokeWidth="1.4"
                     />
-                    <text x={pos.x + 12} y={pos.y + 18} fill={stroke} fontSize="10" fontWeight="600">
+                    <text x={pos.x + 14} y={pos.y + 19} fill={stroke} fontSize="10.5" fontWeight="600">
                       {roleLabelZh(node.role)}
                     </text>
                     {lines.map((line, lIdx) => (
-                      <text key={lIdx} x={pos.x + 12} y={pos.y + 36 + lIdx * 15} fill="var(--fg)" fontSize="11.5">
+                      <text key={lIdx} x={pos.x + 14} y={pos.y + 39 + lIdx * 16} fill="var(--fg)" fontSize="12">
                         {line}
                       </text>
                     ))}
@@ -901,10 +1028,10 @@ export function StudioArtifactCanvas({
           </div>
         </div>
 
-        {/* 4-Class Discriminating Test Matrix */}
+        {/* 2×2 Symmetric 4-Class Discriminating Test Matrix */}
         <div style={styles.card}>
           <h3 style={styles.cardTitle}>四类鉴别性干预测试矩阵</h3>
-          <div style={styles.classGrid}>
+          <div style={styles.classGrid2x2} data-testid="battery-2x2-grid">
             {TEST_CLASSES.map(({ kind, label }) => {
               const clsTests = tests.filter((t) => t.kind === kind)
               const passed = clsTests.filter((t) => resultsByTestId.get(t.test_id)?.passed === true).length
@@ -938,17 +1065,23 @@ export function StudioArtifactCanvas({
                   {tests.map((spec) => {
                     const res = resultsByTestId.get(spec.test_id)
                     const status = res === undefined ? '缺失' : res.passed ? '通过' : '失败'
-                    const clsLabel = TEST_CLASSES.find((c) => c.kind === spec.kind)?.label ?? spec.kind
+                    const clsLabel = humanizeStatus(spec.kind)
                     return (
                       <tr key={spec.test_id}>
-                        <td style={styles.td}>{clsLabel}</td>
-                        <td style={styles.td}>
+                        <td style={{ ...styles.td, whiteSpace: 'nowrap' }}>
+                          <span style={styles.neutralPill}>{clsLabel}</span>
+                        </td>
+                        <td style={{ ...styles.td, whiteSpace: 'nowrap' }}>
                           <span style={status === '通过' ? styles.okPill : status === '失败' ? styles.badPill : styles.warnPill}>
                             {status}
                           </span>
                         </td>
-                        <td style={styles.tdMono}>{formatMetricDelta(res?.metric_delta)}</td>
-                        <td style={styles.td}>{res?.notes ?? spec.expected_behavior}</td>
+                        <td style={styles.tdMono}>
+                          {res?.metric_delta != null ? formatSciUnicode(res.metric_delta) : '—'}
+                        </td>
+                        <td style={styles.td}>
+                          {formatMathLabel(res?.notes || spec.expected_behavior)}
+                        </td>
                       </tr>
                     )
                   })}
@@ -976,7 +1109,7 @@ export function StudioArtifactCanvas({
     const verification = paper.verification
     const peerReview = paper.peer_review
     const manifest = paper.manifest
-    const decision = peerDecisionLabel(peerReview?.decision)
+    const decision = peerDecisionMeta(peerReview?.decision)
 
     return (
       <div style={styles.stack}>
@@ -1053,7 +1186,7 @@ export function StudioArtifactCanvas({
           </details>
         </div>
 
-        {/* Paper Reader (Markdown / Raw LaTeX) */}
+        {/* Paper Reader (Markdown / Syntax-Highlighted LaTeX) */}
         <div style={styles.card}>
           <div style={styles.cardHead}>
             <h3 style={styles.cardTitle}>可验证学术论文</h3>
@@ -1086,9 +1219,7 @@ export function StudioArtifactCanvas({
                 : <p style={styles.mutedText}>暂未生成 Markdown 稿件。</p>}
             </article>
           ) : (
-            <pre style={styles.latexPre} aria-label="LaTeX 源码预览">
-              {paper.manuscript_tex || '% 暂未生成 manuscript.tex'}
-            </pre>
+            <HighlightedLatexViewer source={paper.manuscript_tex || '% 暂未生成 manuscript.tex'} />
           )}
         </div>
 
@@ -1100,8 +1231,10 @@ export function StudioArtifactCanvas({
               {peerReview.critiques.map((c) => (
                 <div key={c.critique_id} style={styles.subCard}>
                   <div style={styles.cardHead}>
-                    <code style={styles.monoAccent}>{c.category}</code>
-                    <span style={c.severity === 'blocking' ? styles.badPill : styles.warnPill}>{c.severity}</span>
+                    <span style={styles.neutralPill}>{humanizeStatus(c.category)}</span>
+                    <span style={c.severity === 'blocking' ? styles.badPill : styles.warnPill}>
+                      {humanizeStatus(c.severity)}
+                    </span>
                   </div>
                   <p style={styles.proseSmall}>{c.message}</p>
                   <p style={styles.mutedSmall}>建议：{c.suggested_action}</p>
@@ -1111,11 +1244,11 @@ export function StudioArtifactCanvas({
                 <div key={req.request_id} style={styles.subCard}>
                   <div style={styles.cardHead}>
                     <code style={styles.monoAccent}>{req.request_id}</code>
-                    <span style={styles.warnPill}>{req.status}</span>
+                    <span style={styles.warnPill}>{humanizeStatus(req.status, '待预登记草案')}</span>
                   </div>
                   <p style={styles.proseSmall}>{req.specification}</p>
                   <p style={styles.mutedSmall}>
-                    目标：{req.target_kind} · execution_ready={String(req.execution_ready)}
+                    目标：{humanizeStatus(req.target_kind)} · {req.execution_ready ? '可执行' : '仅提案（未登记）'}
                   </p>
                 </div>
               ))}
@@ -1174,7 +1307,7 @@ export function StudioArtifactCanvas({
         </nav>
       </header>
 
-      <div style={styles.body}>
+      <div ref={bodyRef} style={styles.body}>
         {activeTab === 'literature' && renderLiteratureTab()}
         {activeTab === 'experiment' && (
           <ExperimentCharts
@@ -1288,7 +1421,7 @@ const styles: Record<string, React.CSSProperties> = {
     border: '1px solid var(--border)',
     borderRadius: 8,
     background: 'var(--card)',
-    padding: '8px 10px',
+    padding: '9px 11px',
     display: 'flex',
     flexDirection: 'column',
     gap: 5,
@@ -1323,53 +1456,51 @@ const styles: Record<string, React.CSSProperties> = {
   },
   quoteMeta: { fontFamily: 'var(--mono)', fontSize: 10.5, color: 'var(--accent)' },
   quoteSnippet: { fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.45 },
-  cryptoDetails: {
-    borderTop: '1px solid var(--border)',
-    paddingTop: 8,
-  },
-  cryptoSummary: {
-    fontSize: 11.5,
-    color: 'var(--faint)',
-    cursor: 'pointer',
-    userSelect: 'none',
-  },
-  cryptoBody: {
-    marginTop: 6,
-    display: 'flex',
-    flexDirection: 'column',
-    gap: 4,
-    wordBreak: 'break-all',
-  },
+  cryptoDetails: { borderTop: '1px solid var(--border)', paddingTop: 8 },
+  cryptoSummary: { fontSize: 11.5, color: 'var(--faint)', cursor: 'pointer', userSelect: 'none' },
+  cryptoBody: { marginTop: 6, display: 'flex', flexDirection: 'column', gap: 4, wordBreak: 'break-all' },
   svgWrap: {
     width: '100%',
     overflowX: 'auto',
     border: '1px solid var(--border)',
     borderRadius: 8,
     background: 'var(--bg)',
-    padding: 8,
+    padding: '10px 8px',
   },
-  svg: { width: '100%', minWidth: 560, height: 'auto', display: 'block' },
+  dagSvg: { width: '100%', minWidth: 520, minHeight: 230, height: 'auto', display: 'block' },
   legendItem: { display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 11, color: 'var(--muted)' },
-  classGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: 8 },
-  tableWrap: { width: '100%', overflowX: 'auto' },
-  table: { width: '100%', borderCollapse: 'collapse', fontSize: 12, fontVariantNumeric: 'tabular-nums' },
+  classGrid2x2: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8 },
+  tableWrap: { width: '100%', overflowX: 'auto', margin: '8px 0' },
+  table: {
+    width: '100%',
+    borderCollapse: 'collapse',
+    fontSize: 12,
+    fontVariantNumeric: 'tabular-nums',
+  },
   th: {
     textAlign: 'left',
-    padding: '6px 8px',
+    padding: '7px 9px',
     borderBottom: '1px solid var(--border)',
     color: 'var(--muted)',
     fontWeight: 600,
     fontSize: 11,
+    whiteSpace: 'nowrap',
   },
-  td: { padding: '7px 8px', borderBottom: '1px solid var(--border)', color: 'var(--fg)', verticalAlign: 'top' },
+  td: {
+    padding: '7px 9px',
+    borderBottom: '1px solid var(--border)',
+    color: 'var(--fg)',
+    verticalAlign: 'top',
+  },
   tdMono: {
-    padding: '7px 8px',
+    padding: '7px 9px',
     borderBottom: '1px solid var(--border)',
     color: 'var(--fg)',
     fontFamily: 'var(--mono)',
     fontSize: 11.5,
     fontVariantNumeric: 'tabular-nums',
     verticalAlign: 'top',
+    whiteSpace: 'nowrap',
   },
   actionBtn: {
     border: '1px solid var(--border)',
@@ -1411,74 +1542,110 @@ const styles: Record<string, React.CSSProperties> = {
     border: '1px solid var(--border)',
     borderRadius: 8,
     background: 'var(--card)',
-    padding: '16px 18px',
-    lineHeight: 1.75,
+    padding: '18px 20px',
+    lineHeight: 1.8,
   },
-  paperH1: { fontSize: 18, fontWeight: 650, color: 'var(--fg)', margin: '0 0 10px', lineHeight: 1.35 },
+  paperH1: { fontSize: 18, fontWeight: 650, color: 'var(--fg)', margin: '0 0 12px', lineHeight: 1.38 },
   paperH2: {
     fontSize: 14.5,
     fontWeight: 600,
     color: 'var(--fg)',
-    margin: '16px 0 8px',
-    paddingBottom: 4,
+    margin: '18px 0 8px',
+    paddingBottom: 5,
     borderBottom: '1px solid var(--border)',
   },
   paperH3: { fontSize: 13, fontWeight: 600, color: 'var(--fg)', margin: '12px 0 6px' },
-  paperP: { fontSize: 13, color: 'var(--fg)', margin: '0 0 10px', lineHeight: 1.75 },
+  paperP: { fontSize: 13.2, color: 'var(--fg)', margin: '0 0 11px', lineHeight: 1.8 },
   paperUl: { margin: '6px 0 10px', paddingLeft: 18 },
-  paperLi: { fontSize: 12, color: 'var(--muted)', marginBottom: 5, lineHeight: 1.6 },
+  paperLi: { fontSize: 12.2, color: 'var(--muted)', marginBottom: 6, lineHeight: 1.6 },
+  refCardList: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 },
+  refCard: {
+    border: '1px solid var(--border)',
+    borderRadius: 8,
+    background: 'var(--panel)',
+    padding: '8px 11px',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+  },
+  refCardHead: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
+  refKey: { fontFamily: 'var(--mono)', fontSize: 11.5, color: 'var(--fg)' },
+  refExcerpt: { fontSize: 12, color: 'var(--muted)', margin: 0, lineHeight: 1.55 },
   inlineBold: { fontWeight: 600, color: 'var(--fg)' },
   inlineCode: {
     fontFamily: 'var(--mono)',
-    fontSize: '0.9em',
+    fontSize: '0.88em',
     color: 'var(--fg)',
     background: 'var(--panel)',
     border: '1px solid var(--border)',
     borderRadius: 4,
     padding: '1px 5px',
   },
-  refPill: {
+  refSuperPill: {
     display: 'inline-flex',
     alignItems: 'center',
     fontFamily: 'var(--mono)',
-    fontSize: 11,
-    color: 'var(--accent)',
-    background: 'var(--panel)',
-    border: '1px solid var(--border)',
-    borderRadius: 5,
-    padding: '1px 6px',
+    fontSize: 10.5,
+    color: '#7cb3ff',
+    background: 'rgba(124, 179, 255, 0.10)',
+    border: '1px solid rgba(124, 179, 255, 0.28)',
+    borderRadius: 999,
+    padding: '0px 6px',
     margin: '0 2px',
     cursor: 'pointer',
+    verticalAlign: 'super',
+    lineHeight: 1.5,
   },
-  evPill: {
+  evSuperPill: {
     display: 'inline-flex',
     alignItems: 'center',
     fontFamily: 'var(--mono)',
-    fontSize: 11,
-    color: 'var(--ok)',
-    background: 'var(--panel)',
-    border: '1px solid var(--border)',
-    borderRadius: 5,
-    padding: '1px 6px',
+    fontSize: 10.5,
+    color: '#34d399',
+    background: 'rgba(52, 211, 153, 0.10)',
+    border: '1px solid rgba(52, 211, 153, 0.28)',
+    borderRadius: 999,
+    padding: '0px 6px',
     margin: '0 2px',
     cursor: 'pointer',
-    fontVariantNumeric: 'tabular-nums',
+    verticalAlign: 'super',
+    lineHeight: 1.5,
   },
-  latexPre: {
-    margin: 0,
-    padding: 14,
+  latexWrap: {
     border: '1px solid var(--border)',
     borderRadius: 8,
     background: 'var(--bg)',
+    maxHeight: 500,
+    overflow: 'auto',
     fontFamily: 'var(--mono)',
     fontSize: 11.5,
-    lineHeight: 1.6,
-    color: 'var(--fg)',
-    overflowX: 'auto',
-    maxHeight: 480,
+    lineHeight: 1.65,
+    padding: '8px 0',
+  },
+  latexRow: {
+    display: 'grid',
+    gridTemplateColumns: '40px minmax(0, 1fr)',
+    columnGap: 10,
+    padding: '0 12px 0 6px',
+  },
+  latexLineNum: {
+    color: 'var(--faint)',
+    textAlign: 'right',
+    paddingRight: 8,
+    borderRight: '1px solid var(--border)',
+    userSelect: 'none',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  latexLineCode: {
     whiteSpace: 'pre-wrap',
     wordBreak: 'break-word',
+    color: 'var(--fg)',
   },
+  texComment: { color: '#64748b', fontStyle: 'italic' },
+  texCommand: { color: '#7cb3ff' },
+  texArg: { color: '#34d399' },
+  texOpt: { color: '#f59e0b' },
+  texMath: { color: '#c4b5fd' },
   dot: { width: 6, height: 6, borderRadius: '50%', display: 'inline-block', flex: 'none' },
   okPill: {
     display: 'inline-flex',
@@ -1491,6 +1658,7 @@ const styles: Record<string, React.CSSProperties> = {
     padding: '2px 8px',
     background: 'var(--card)',
     fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
   },
   warnPill: {
     display: 'inline-flex',
@@ -1503,6 +1671,7 @@ const styles: Record<string, React.CSSProperties> = {
     padding: '2px 8px',
     background: 'var(--card)',
     fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
   },
   badPill: {
     display: 'inline-flex',
@@ -1515,6 +1684,7 @@ const styles: Record<string, React.CSSProperties> = {
     padding: '2px 8px',
     background: 'var(--card)',
     fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
   },
   neutralPill: {
     display: 'inline-flex',
@@ -1527,6 +1697,7 @@ const styles: Record<string, React.CSSProperties> = {
     padding: '2px 8px',
     background: 'var(--card)',
     fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
   },
   monoMuted: { fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' },
   monoAccent: { fontFamily: 'var(--mono)', fontSize: 11.5, color: 'var(--accent)', fontVariantNumeric: 'tabular-nums' },

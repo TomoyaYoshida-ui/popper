@@ -5,6 +5,8 @@ import {
   fetchStudioConfig,
   fetchStudioSession,
   fetchStudioSessions,
+  humanizeStatus,
+  isStudioSnapshot,
   postStudioMessage,
   subscribeStudioSession,
   type StudioActionKind,
@@ -37,14 +39,7 @@ const TITLEBAR_THEMES: Record<string, { color: string; symbolColor: string; heig
   light: { color: '#f2eee6', symbolColor: '#504941', height: 42 },
 }
 
-const STATUS_LABELS: Record<string, string> = {
-  running: '运行中',
-  awaiting_approval: '待批准',
-  completed: '已完成',
-  stopped: '已停止',
-  failed: '失败',
-  rejected: '已驳回',
-}
+const TERMINAL_STATUSES = new Set(['completed', 'stopped', 'failed', 'rejected'])
 
 function currentThemeKey(): string {
   if (typeof document === 'undefined') return 'cool'
@@ -65,17 +60,29 @@ function tabForEvent(type: string): StudioArtifactTab | null {
   return null
 }
 
+function defaultTabForArtifacts(artifacts: StudioSessionSnapshot['artifacts'] | undefined): StudioArtifactTab {
+  if (!artifacts) return 'literature'
+  if (artifacts.paper) return 'paper'
+  if (artifacts.mechanism) return 'mechanism'
+  if (artifacts.experiment) return 'experiment'
+  return 'literature'
+}
+
 function mergeEvent(list: StudioEvent[], incoming: StudioEvent): StudioEvent[] {
-  if (list.some((item) => item.seq === incoming.seq && item.type === incoming.type)) {
-    return list
+  const safe = Array.isArray(list) ? list : []
+  if (safe.some((item) => item?.seq === incoming.seq && item?.type === incoming.type)) {
+    return safe
   }
-  return [...list, incoming].sort((a, b) => a.seq - b.seq)
+  return [...safe, incoming].sort((a, b) => a.seq - b.seq)
 }
 
 export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
   const isDesktop = typeof window !== 'undefined' && Boolean(window.popperDesktop?.isDesktop)
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window === 'undefined' ? true : window.innerWidth > 960,
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window === 'undefined' ? 1440 : window.innerWidth,
+  )
+  const [sidebarMode, setSidebarMode] = useState<'expanded' | 'compact' | 'hidden'>(() =>
+    typeof window === 'undefined' ? 'expanded' : window.innerWidth > 960 ? 'expanded' : 'hidden',
   )
   const [config, setConfig] = useState<StudioConfig | null>(null)
   const [sessions, setSessions] = useState<StudioSessionMeta[]>([])
@@ -90,8 +97,27 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
   const [approving, setApproving] = useState(false)
   const [sending, setSending] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
   const activeIdRef = useRef<string | null>(null)
   activeIdRef.current = activeSessionId
+  const userPinnedTabRef = useRef(false)
+  const seenArtifactTabsRef = useRef<Set<StudioArtifactTab>>(new Set())
+  const activeStatusRef = useRef<string>('running')
+  activeStatusRef.current = snapshot?.session?.status ?? 'running'
+
+  // Track viewport width to auto-compact left sidebar on < 1480px when Artifact Canvas opens
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onResize = () => setViewportWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  useEffect(() => {
+    if (canvasOpen && viewportWidth < 1480 && sidebarMode === 'expanded') {
+      setSidebarMode('compact')
+    }
+  }, [canvasOpen, viewportWidth])
 
   // Sync Electron native Windows titlebar overlay colors whenever theme changes
   useEffect(() => {
@@ -117,7 +143,7 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
         !target?.closest('textarea,input,[contenteditable]')
       ) {
         event.preventDefault()
-        setSidebarOpen((open) => !open)
+        setSidebarMode((mode) => (mode === 'expanded' ? 'compact' : 'expanded'))
         return
       }
       if (event.altKey && event.key.toLowerCase() === 'n') {
@@ -144,7 +170,7 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
   const loadSessions = useCallback(async () => {
     try {
       const list = await fetchStudioSessions()
-      setSessions(list)
+      setSessions(Array.isArray(list) ? list : [])
     } catch {
       /* Graceful fallback when studio backend is offline. */
     }
@@ -155,33 +181,63 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
     void loadSessions()
   }, [loadConfig, loadSessions])
 
-  const refreshSnapshot = useCallback(async (id: string) => {
+  const applySnapshot = useCallback((next: unknown): next is StudioSessionSnapshot => {
+    if (!isStudioSnapshot(next)) return false
+    const normalized: StudioSessionSnapshot = {
+      schema_version: next.schema_version,
+      session: next.session,
+      events: Array.isArray(next.events) ? next.events : [],
+      artifacts: next.artifacts && typeof next.artifacts === 'object' ? next.artifacts : {},
+    }
+    setSnapshot(normalized)
+    setSessions((prev) => {
+      const exists = prev.some((s) => s.session_id === normalized.session.session_id)
+      if (!exists) return [normalized.session, ...prev]
+      return prev.map((s) => (s.session_id === normalized.session.session_id ? normalized.session : s))
+    })
+    return true
+  }, [])
+
+  const refreshSnapshot = useCallback(async (id: string, selectInitialTab = false) => {
     try {
       const next = await fetchStudioSession(id)
       if (activeIdRef.current !== id) return
-      setSnapshot(next)
-      setSessions((prev) => {
-        const exists = prev.some((s) => s.session_id === next.session.session_id)
-        if (!exists) return [next.session, ...prev]
-        return prev.map((s) => (s.session_id === next.session.session_id ? next.session : s))
-      })
+      if (applySnapshot(next) && selectInitialTab && !userPinnedTabRef.current) {
+        const chosen = defaultTabForArtifacts(next.artifacts)
+        if (next.artifacts?.literature) seenArtifactTabsRef.current.add('literature')
+        if (next.artifacts?.experiment) seenArtifactTabsRef.current.add('experiment')
+        if (next.artifacts?.mechanism) seenArtifactTabsRef.current.add('mechanism')
+        if (next.artifacts?.paper) seenArtifactTabsRef.current.add('paper')
+        setCanvasTab(chosen)
+      }
     } catch (cause) {
       if (activeIdRef.current === id) setError((cause as Error).message)
     }
-  }, [])
+  }, [applySnapshot])
 
-  // Subscribe to live SSE stream whenever a session is active
+  const shouldStream = Boolean(
+    activeSessionId && (!snapshot?.session || !TERMINAL_STATUSES.has(snapshot.session.status)),
+  )
+
+  // Hydrate snapshot when switching sessions
   useEffect(() => {
     if (!activeSessionId) return
+    userPinnedTabRef.current = false
+    seenArtifactTabsRef.current = new Set()
+    void refreshSnapshot(activeSessionId, true)
+  }, [activeSessionId, refreshSnapshot])
+
+  // Subscribe to live SSE stream ONLY while the active session is still non-terminal
+  useEffect(() => {
+    if (!activeSessionId || !shouldStream) return
     let alive = true
-    void refreshSnapshot(activeSessionId)
 
     const unsubscribe = subscribeStudioSession(
       activeSessionId,
       (ev) => {
         if (!alive || activeIdRef.current !== activeSessionId) return
         setSnapshot((prev) => {
-          if (!prev || prev.session.session_id !== activeSessionId) return prev
+          if (!prev?.session || prev.session.session_id !== activeSessionId) return prev
           const nextEvents = mergeEvent(prev.events, ev)
           const nextSession = { ...prev.session }
           if (ev.type === 'approval_required') nextSession.status = 'awaiting_approval'
@@ -197,8 +253,16 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
           return { ...prev, session: nextSession, events: nextEvents }
         })
 
+        // ONLY auto-select a tab if the user has NOT manually clicked a tab
+        // AND this artifact tab is arriving for the first time during an active run!
         const autoTab = tabForEvent(ev.type)
-        if (autoTab) {
+        if (
+          autoTab &&
+          !userPinnedTabRef.current &&
+          !seenArtifactTabsRef.current.has(autoTab) &&
+          !TERMINAL_STATUSES.has(activeStatusRef.current)
+        ) {
+          seenArtifactTabsRef.current.add(autoTab)
           setCanvasTab(autoTab)
           setCanvasOpen(true)
         }
@@ -216,7 +280,7 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
             'error',
           ].includes(ev.type)
         ) {
-          void refreshSnapshot(activeSessionId)
+          void refreshSnapshot(activeSessionId, false)
         }
       },
       () => {
@@ -228,7 +292,7 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
       alive = false
       unsubscribe()
     }
-  }, [activeSessionId, refreshSnapshot])
+  }, [activeSessionId, shouldStream, refreshSnapshot])
 
   const handleLaunch = async (input: {
     prompt: string
@@ -240,12 +304,13 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
     setError(null)
     try {
       const created = await createStudioSession(input)
-      setSnapshot(created)
+      if (!isStudioSnapshot(created)) {
+        throw new Error('创建研究会话响应格式异常，请重试。')
+      }
+      userPinnedTabRef.current = false
+      seenArtifactTabsRef.current = new Set()
+      applySnapshot(created)
       setActiveSessionId(created.session.session_id)
-      setSessions((prev) => [
-        created.session,
-        ...prev.filter((s) => s.session_id !== created.session.session_id),
-      ])
       setCanvasOpen(true)
       setCanvasTab('literature')
       setInspectorItem(null)
@@ -259,6 +324,8 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
   const handleSelectSession = (id: string) => {
     setError(null)
     setInspectorItem(null)
+    userPinnedTabRef.current = false
+    seenArtifactTabsRef.current = new Set()
     setActiveSessionId(id)
     setCanvasOpen(true)
   }
@@ -269,15 +336,38 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
     setSnapshot(null)
     setCanvasOpen(false)
     setInspectorItem(null)
+    userPinnedTabRef.current = false
+    seenArtifactTabsRef.current = new Set()
+    if (viewportWidth >= 1120) setSidebarMode('expanded')
   }
+
+  const handleUserTabChange = useCallback((tab: StudioArtifactTab) => {
+    userPinnedTabRef.current = true
+    setCanvasTab(tab)
+    setCanvasOpen(true)
+  }, [])
 
   const handleApprove = async (approved: boolean, note?: string) => {
     if (!activeSessionId || approving) return
     setApproving(true)
     setError(null)
     try {
-      const updated = await approveStudioSession(activeSessionId, { approved, note })
-      setSnapshot(updated)
+      const res = await approveStudioSession(activeSessionId, { approved, note })
+      if (!applySnapshot(res)) {
+        // Backend returns { session_id, approved, note }; optimistically advance status & refresh safely!
+        setSnapshot((prev) =>
+          prev?.session
+            ? {
+                ...prev,
+                session: {
+                  ...prev.session,
+                  status: approved ? 'running' : 'stopped',
+                },
+              }
+            : prev,
+        )
+        void refreshSnapshot(activeSessionId, false)
+      }
       void loadSessions()
     } catch (cause) {
       setError((cause as Error).message)
@@ -291,11 +381,12 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
     setSending(true)
     setError(null)
     try {
-      const updated = await postStudioMessage(activeSessionId, { text, action })
-      setSnapshot(updated)
+      const res = await postStudioMessage(activeSessionId, { text, action })
+      if (!applySnapshot(res)) {
+        await refreshSnapshot(activeSessionId, false)
+      }
       if (action === 'verify_paper' || action === 'peer_review') {
-        setCanvasTab('paper')
-        setCanvasOpen(true)
+        handleUserTabChange('paper')
       }
     } catch (cause) {
       setError((cause as Error).message)
@@ -313,11 +404,6 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
           ? '触发红队对抗审稿并列出潜在漏洞'
           : '总结当前研究产物与证据链')
     await handleSendMessage(label, action)
-  }
-
-  const openCanvasTab = (tab: StudioArtifactTab) => {
-    setCanvasTab(tab)
-    setCanvasOpen(true)
   }
 
   const switchTheme = useCallback((theme: WorkbenchTheme) => {
@@ -350,39 +436,40 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
           label: '证据画布：综述与假说',
           category: 'Mode',
           keywords: ['literature', 'charter', '文献', '综述'],
-          run: () => openCanvasTab('literature'),
+          run: () => handleUserTabChange('literature'),
         },
         {
           id: 'tab-exp',
           label: '证据画布：实验与代码',
           category: 'Mode',
           keywords: ['experiment', 'chart', 'diff', '实验', '代码'],
-          run: () => openCanvasTab('experiment'),
+          run: () => handleUserTabChange('experiment'),
         },
         {
           id: 'tab-mech',
           label: '证据画布：机理验证',
           category: 'Mode',
           keywords: ['mechanism', 'dag', 'causal', '机理', '因果'],
-          run: () => openCanvasTab('mechanism'),
+          run: () => handleUserTabChange('mechanism'),
         },
         {
           id: 'tab-paper',
           label: '证据画布：论文与证明',
           category: 'Mode',
           keywords: ['paper', 'latex', 'proof', '论文', '证明'],
-          run: () => openCanvasTab('paper'),
+          run: () => handleUserTabChange('paper'),
         },
       )
     }
 
     for (const s of sessions) {
+      if (!s?.session_id) continue
       items.push({
         id: `session-${s.session_id}`,
-        label: s.title || s.prompt.slice(0, 48),
+        label: s.title || s.prompt?.slice(0, 48) || s.session_id,
         category: 'Study',
-        hint: STATUS_LABELS[s.status] ?? s.status,
-        keywords: [s.preset, s.prompt],
+        hint: humanizeStatus(s.status),
+        keywords: [s.preset ?? '', s.prompt ?? ''],
         run: () => handleSelectSession(s.session_id),
       })
     }
@@ -390,7 +477,7 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
     if (onOpenLegacyAudit) {
       items.push({
         id: 'open-legacy-audit',
-        label: '切换到专业审计台（完整 M1–M12 工作台）',
+        label: '切换到专业审计台（底层研究工作台）',
         category: 'Mode',
         keywords: ['audit', 'legacy', 'workbench', '审计'],
         run: onOpenLegacyAudit,
@@ -405,10 +492,21 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
     )
 
     return items
-  }, [activeSessionId, sessions, onOpenLegacyAudit, switchTheme])
+  }, [activeSessionId, sessions, onOpenLegacyAudit, switchTheme, handleUserTabChange])
 
   const connected = config?.mode === 'llm_connected'
-  const activeTitle = snapshot?.session.title || snapshot?.session.prompt?.slice(0, 42)
+  const activeSession = snapshot?.session ?? null
+  const activeTitle = activeSession?.title || activeSession?.prompt?.slice(0, 42)
+  const sidebarVisible = sidebarMode !== 'hidden'
+  const sidebarCompact = sidebarMode === 'compact'
+
+  const cycleSidebar = () => {
+    if (viewportWidth <= 860) {
+      setSidebarMode((mode) => (mode === 'hidden' ? 'expanded' : 'hidden'))
+    } else {
+      setSidebarMode((mode) => (mode === 'expanded' ? 'compact' : 'expanded'))
+    }
+  }
 
   return (
     <div className={`studio-shell ${isDesktop ? 'is-desktop' : ''}`}>
@@ -416,9 +514,9 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
         <button
           type="button"
           className="icon-button"
-          title={sidebarOpen ? '收起研究列表 (Ctrl+B)' : '展开研究列表 (Ctrl+B)'}
-          aria-label={sidebarOpen ? '收起研究列表' : '展开研究列表'}
-          onClick={() => setSidebarOpen((open) => !open)}
+          title={sidebarMode === 'expanded' ? '折叠研究列表 (Ctrl+B)' : '展开研究列表 (Ctrl+B)'}
+          aria-label={sidebarMode === 'expanded' ? '收起研究列表' : '展开研究列表'}
+          onClick={cycleSidebar}
         >
           <WorkbenchIcon kind="sidebar" />
         </button>
@@ -436,7 +534,7 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
         {activeTitle && (
           <>
             <span className="studio-topbar-sep" aria-hidden="true">/</span>
-            <span className="studio-topbar-title" title={snapshot?.session.prompt}>{activeTitle}</span>
+            <span className="studio-topbar-title" title={activeSession?.prompt}>{activeTitle}</span>
           </>
         )}
 
@@ -457,7 +555,7 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
             <span>模型配置</span>
           </button>
 
-          {snapshot && (
+          {activeSession && (
             <button
               type="button"
               className={`studio-top-btn ${canvasOpen ? 'active' : ''}`}
@@ -471,7 +569,7 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
 
           <button
             type="button"
-            className="studio-top-btn"
+            className="studio-top-btn studio-cmd-btn"
             aria-label="打开命令面板"
             onClick={() => setPaletteOpen(true)}
           >
@@ -493,39 +591,66 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
       </header>
 
       <div className="studio-body">
-        {sidebarOpen && (
-          <aside className="studio-sidebar" aria-label="研究会话列表">
-            <button type="button" className="studio-new-btn" onClick={handleNewResearch}>
+        {sidebarVisible && (
+          <aside
+            className={`studio-sidebar ${sidebarCompact ? 'compact' : ''}`}
+            aria-label="研究会话列表"
+          >
+            <button
+              type="button"
+              className="studio-new-btn"
+              title="新建研究 (Alt N)"
+              aria-label="新研究"
+              onClick={handleNewResearch}
+            >
               <WorkbenchIcon kind="plus" />
-              <span>新研究</span>
-              <kbd>Alt N</kbd>
+              {!sidebarCompact && (
+                <>
+                  <span>新研究</span>
+                  <kbd>Alt N</kbd>
+                </>
+              )}
             </button>
 
             <div className="studio-session-list">
-              <div className="studio-sidebar-label">研究记录</div>
+              {!sidebarCompact && <div className="studio-sidebar-label">研究记录</div>}
               {sessions.length === 0 ? (
-                <div className="studio-sidebar-empty">
-                  还没有研究会话。在右侧输入问题或点击示例，即可实时启动端到端科学验证。
-                </div>
+                !sidebarCompact && (
+                  <div className="studio-sidebar-empty">
+                    还没有研究会话。在右侧输入问题或点击示例，即可实时启动端到端科学验证。
+                  </div>
+                )
               ) : (
                 sessions.map((item) => {
+                  if (!item?.session_id) return null
                   const isActive = item.session_id === activeSessionId
+                  const label = item.title || item.prompt || item.session_id
                   return (
                     <button
                       key={item.session_id}
                       type="button"
                       className={`studio-session-item ${isActive ? 'active' : ''}`}
+                      title={label}
                       aria-current={isActive ? 'page' : undefined}
                       onClick={() => handleSelectSession(item.session_id)}
                     >
-                      <div className="studio-session-row">
-                        <span className={`studio-state-dot ${item.status}`} aria-hidden="true" />
-                        <span className="studio-session-title">{item.title || item.prompt}</span>
-                      </div>
-                      <div className="studio-session-meta">
-                        <span>{STATUS_LABELS[item.status] ?? item.status}</span>
-                        {item.event_count != null && <span className="tabular-nums">· {item.event_count} 步</span>}
-                      </div>
+                      {sidebarCompact ? (
+                        <span className="studio-compact-session">
+                          <span className={`studio-state-dot ${item.status}`} aria-hidden="true" />
+                          <span className="studio-compact-initial">{label.slice(0, 1).toUpperCase()}</span>
+                        </span>
+                      ) : (
+                        <>
+                          <div className="studio-session-row">
+                            <span className={`studio-state-dot ${item.status}`} aria-hidden="true" />
+                            <span className="studio-session-title">{label}</span>
+                          </div>
+                          <div className="studio-session-meta">
+                            <span>{humanizeStatus(item.status)}</span>
+                            {item.event_count != null && <span className="tabular-nums">· {item.event_count} 步</span>}
+                          </div>
+                        </>
+                      )}
                     </button>
                   )
                 })
@@ -534,15 +659,17 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
 
             <footer className="studio-sidebar-foot">
               <SettingsMenu placement="rail" />
-              <span className="muted" style={{ fontSize: 11 }}>
-                {isDesktop ? 'Popper Desktop' : '本地科研引擎'}
-              </span>
+              {!sidebarCompact && (
+                <span className="muted" style={{ fontSize: 11 }}>
+                  {isDesktop ? 'Popper Desktop' : '本地科研引擎'}
+                </span>
+              )}
             </footer>
           </aside>
         )}
 
         <main className="studio-center">
-          {!snapshot ? (
+          {!activeSession ? (
             <StudioWelcome
               config={config}
               busy={launching}
@@ -551,48 +678,55 @@ export function StudioApp({ onOpenLegacyAudit }: StudioAppProps) {
               onOpenModelConfig={() => setModelModalOpen(true)}
             />
           ) : (
-            <PanelBoundary key={snapshot.session.session_id}>
+            <PanelBoundary key={activeSession.session_id}>
               <StudioStream
-                session={snapshot.session}
-                events={snapshot.events}
-                artifacts={snapshot.artifacts}
+                session={activeSession}
+                events={snapshot?.events ?? []}
+                artifacts={snapshot?.artifacts ?? {}}
                 approving={approving}
                 sending={sending}
                 error={error}
                 onApprove={handleApprove}
                 onSendMessage={handleSendMessage}
-                onOpenCanvasTab={openCanvasTab}
+                onOpenCanvasTab={handleUserTabChange}
                 onInspect={setInspectorItem}
               />
             </PanelBoundary>
           )}
         </main>
 
-        {snapshot && canvasOpen && (
+        {activeSession && canvasOpen && (
           <section className="studio-canvas-pane" aria-label="实时证据画布">
-            <PanelBoundary key={`canvas:${snapshot.session.session_id}`}>
+            <PanelBoundary key={`canvas:${activeSession.session_id}`}>
               <StudioArtifactCanvas
-                artifacts={snapshot.artifacts}
+                artifacts={snapshot?.artifacts ?? {}}
                 activeTab={canvasTab}
-                onTabChange={setCanvasTab}
+                onTabChange={handleUserTabChange}
                 onClose={() => setCanvasOpen(false)}
                 onRunAction={handleCanvasAction}
                 onInspect={setInspectorItem}
-                sessionStatus={snapshot.session.status}
+                sessionStatus={activeSession.status}
                 busyAction={sending}
               />
             </PanelBoundary>
           </section>
         )}
+      </div>
 
-        {inspectorItem && (
+      {inspectorItem && (
+        <>
+          <div
+            className="studio-inspector-backdrop"
+            aria-hidden="true"
+            onClick={() => setInspectorItem(null)}
+          />
           <InspectorDrawer
             item={inspectorItem}
             onClose={() => setInspectorItem(null)}
             onSelectItem={setInspectorItem}
           />
-        )}
-      </div>
+        </>
+      )}
 
       <ModelConfigModal
         open={modelModalOpen}

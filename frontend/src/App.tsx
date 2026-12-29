@@ -44,6 +44,7 @@ import { MaterializeDialog } from './components/MaterializeDialog'
 import { MetricBars, type BarPoint } from './components/charts'
 import { AgentChatPane, type SlashCommandId } from './components/AgentChatPane'
 import { WorkbenchShell } from './components/WorkbenchShell'
+import { PanelBoundary } from './components/PanelBoundary'
 import { StudioApp } from './components/StudioApp'
 import { CommandPalette, type CommandItem } from './components/CommandPalette'
 import { LiteratureGraphView } from './components/LiteratureGraphView'
@@ -232,7 +233,11 @@ export default function App({ initialMode = 'studio' }: { initialMode?: 'studio'
   const [viewMode, setViewMode] = useState<'studio' | 'legacy'>(initialMode)
 
   if (viewMode === 'studio') {
-    return <StudioApp onOpenLegacyAudit={() => setViewMode('legacy')} />
+    return (
+      <PanelBoundary>
+        <StudioApp onOpenLegacyAudit={() => setViewMode('legacy')} />
+      </PanelBoundary>
+    )
   }
 
   return (

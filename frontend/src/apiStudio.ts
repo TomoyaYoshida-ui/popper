@@ -113,7 +113,6 @@ export type StudioEvent = {
   timestamp?: string
   session_id?: string
   data?: Record<string, unknown>
-  // Optional compatibility aliases
   event_id?: string
   step?: string
   title?: string
@@ -153,6 +152,7 @@ export type StudioExperimentArtifact = {
   benchmark_receipt?: Record<string, unknown> | null
   conservation_receipt?: Record<string, unknown> | null
   chart_series?: StudioChartSeries[]
+  negative_control?: Record<string, unknown> | null
   summary?: string
   [key: string]: unknown
 }
@@ -185,13 +185,122 @@ export type StudioSessionSnapshot = {
 }
 
 export type StudioArtifactCanvasProps = {
-  artifacts: StudioArtifacts
+  artifacts: StudioArtifacts | null | undefined
   activeTab: StudioArtifactTab
   onTabChange: (tab: StudioArtifactTab) => void
   onClose?: () => void
-  onRunAction?: (action: StudioActionKind) => Promise<void> | void
+  onRunAction?: (action: StudioActionKind, text?: string) => Promise<void> | void
   onInspect?: (item: InspectorItem) => void
-  sessionStatus?: StudioSessionStatus
+  sessionStatus?: StudioSessionStatus | string
+  busyAction?: boolean
+}
+
+const SUPERSCRIPT_DIGITS: Record<string, string> = {
+  '-': '⁻',
+  '+': '',
+  '0': '⁰',
+  '1': '¹',
+  '2': '²',
+  '3': '³',
+  '4': '⁴',
+  '5': '⁵',
+  '6': '⁶',
+  '7': '⁷',
+  '8': '⁸',
+  '9': '⁹',
+}
+
+/** Format numeric values cleanly in Unicode scientific notation (e.g. 8.58 × 10⁻¹²), never rounding tiny numbers to 0.00. */
+export function formatSci(value: number | string | null | undefined, sigDigits = 2): string {
+  if (value == null || value === '') return '—'
+  const num = typeof value === 'number' ? value : Number(value)
+  if (!Number.isFinite(num)) return String(value)
+  if (num === 0) return '0'
+  const abs = Math.abs(num)
+  if (abs < 1e-3 || abs >= 1e5) {
+    const expStr = num.toExponential(sigDigits)
+    const [mantissa, expRaw] = expStr.split('e')
+    const expNum = Number(expRaw)
+    const sup = String(expNum)
+      .split('')
+      .map((ch) => SUPERSCRIPT_DIGITS[ch] ?? ch)
+      .join('')
+    return `${mantissa} × 10${sup}`
+  }
+  if (Number.isInteger(num)) return num.toLocaleString()
+  return Number(num.toPrecision(Math.max(3, sigDigits + 2))).toString()
+}
+
+const STATUS_LABELS: Record<string, string> = {
+  mechanistically_corroborated_within_tested_interventions: '测试干预内机理获实证',
+  mechanistically_corroborated: '机理获实证',
+  corroborated: '机理获实证',
+  supported: '获得支持',
+  supported_in_scope: '范围内获支持',
+  confounded_or_unidentified: '存在混杂 / 未识别',
+  confounded: '存在混杂',
+  mechanistically_refuted: '机理被反驳',
+  refuted: '被反驳',
+  insufficient_evidence: '证据尚不足',
+  inconclusive: '证据不足',
+  not_evaluated: '尚未评估',
+  approved_for_dev: '已批准开发实验',
+  accept_verified: '红队审稿通过',
+  revise_and_resubmit: '需补充验证后重审',
+  major_revision: '需重大修订',
+  reject_unverified: '未通过核验',
+  proposed_unregistered: '待预登记草案',
+  registered_independent_confirmation: '预注册独立确认集',
+  single_scientific_authority: '单科学权威',
+  local_deterministic: '本地确定性模式',
+  llm_connected: 'LLM 已连接',
+  running: '运行中',
+  awaiting_approval: '等待批准',
+  completed: '已完成',
+  stopped: '已停止',
+  failed: '执行失败',
+  rejected: '已驳回',
+  passed: '通过',
+  valid: '已验证有效',
+  in_progress_dev: '开发集探索中',
+  stale_superseded: '上游版本已更新',
+  invalidated_refuted: '已失效（被反驳）',
+  invalidated_inconclusive: '已失效（证据不足）',
+  integrity_locked: '完整性锁定',
+  scout: '文献侦察',
+  theorist: '机理理论',
+  engineer: '实验工程',
+  skeptic: '红队质疑',
+  statistician: '统计审计',
+  negative_control: '阴性对照',
+  targeted_ablation: '定向消融',
+  invariance_perturbation: '不变性扰动',
+  formal_conservation_check: '形式守恒校验',
+  intervention: '干预因子',
+  mediator: '中介机制',
+  outcome: '目标观测',
+  confounder: '混杂因子',
+}
+
+/** Map backend snake_case enums cleanly to concise Chinese scientific labels. */
+export function humanizeStatus(raw: string | null | undefined, fallback = '—'): string {
+  if (!raw || typeof raw !== 'string') return fallback
+  const trimmed = raw.trim()
+  if (!trimmed) return fallback
+  const exact = STATUS_LABELS[trimmed] ?? STATUS_LABELS[trimmed.toLowerCase()]
+  if (exact) return exact
+  return trimmed.replace(/_/g, ' ')
+}
+
+export function isStudioSnapshot(value: unknown): value is StudioSessionSnapshot {
+  if (!value || typeof value !== 'object') return false
+  const rec = value as Record<string, unknown>
+  const session = rec.session
+  return Boolean(
+    session &&
+      typeof session === 'object' &&
+      typeof (session as Record<string, unknown>).session_id === 'string',
+  )
 }
 
 let cachedToken: string | null = null
@@ -289,8 +398,8 @@ export function fetchStudioSession(id: string, signal?: AbortSignal): Promise<St
 export function approveStudioSession(
   id: string,
   input: { approved: boolean; note?: string },
-): Promise<StudioSessionSnapshot> {
-  return studioRequest<StudioSessionSnapshot>(
+): Promise<Partial<StudioSessionSnapshot> & Record<string, unknown>> {
+  return studioRequest<Partial<StudioSessionSnapshot> & Record<string, unknown>>(
     `/api/v1/studio/sessions/${encodeURIComponent(id)}/approve`,
     { method: 'POST', body: input },
   )
@@ -299,8 +408,8 @@ export function approveStudioSession(
 export function postStudioMessage(
   id: string,
   input: { text?: string; action?: StudioActionKind },
-): Promise<StudioSessionSnapshot> {
-  return studioRequest<StudioSessionSnapshot>(
+): Promise<Partial<StudioSessionSnapshot> & Record<string, unknown>> {
+  return studioRequest<Partial<StudioSessionSnapshot> & Record<string, unknown>>(
     `/api/v1/studio/sessions/${encodeURIComponent(id)}/message`,
     { method: 'POST', body: input },
   )

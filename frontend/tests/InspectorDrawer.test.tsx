@@ -128,7 +128,8 @@ describe('InspectorDrawer', () => {
         onClose={vi.fn()}
       />,
     )
-    expect(screen.getByText('corroborated')).toBeTruthy()
+    expect(screen.getByText('机理获实证')).toBeTruthy()
+    expect(screen.getByText('中介机制')).toBeTruthy()
     expect(screen.getByText('verdict-hash-42')).toBeTruthy()
 
     rerender(
@@ -179,5 +180,49 @@ describe('InspectorDrawer', () => {
     )
     expect(screen.getByText('离线验真通过')).toBeTruthy()
     expect(screen.getByText('\\section{Results}')).toBeTruthy()
+  })
+
+  it('formats tiny observations in Unicode scientific notation and renders structured swarm envelope fields', () => {
+    const { rerender } = render(
+      <InspectorDrawer
+        item={{
+          kind: 'obs',
+          id: 'OBS-liouville',
+          value: 8.5774e-12,
+          unit: '|det(J)-1|',
+          scope: 'registered_independent_confirmation',
+          receiptIntegrityOk: true,
+        }}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('8.58 × 10⁻¹² |det(J)-1|')).toBeTruthy()
+    expect(screen.getByText('预注册独立确认集')).toBeTruthy()
+
+    rerender(
+      <InspectorDrawer
+        item={{
+          kind: 'swarm_envelope',
+          id: 'ENV-skeptic-2',
+          round: 2,
+          role: 'skeptic',
+          blocking: true,
+          raw: {
+            payload: {
+              summary: 'Chaos regime damping check required.',
+              findings: ['Damped control increases drift to 0.1077'],
+              required_remediation: 'Add explicit negative control row.',
+              claim_ids: ['CLM-01'],
+            },
+          },
+        }}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('红队质疑')).toBeTruthy()
+    expect(screen.getByText('Chaos regime damping check required.')).toBeTruthy()
+    expect(screen.getByText('Damped control increases drift to 0.1077')).toBeTruthy()
+    expect(screen.getByText('Add explicit negative control row.')).toBeTruthy()
+    expect(screen.getByText('CLM-01')).toBeTruthy()
   })
 })

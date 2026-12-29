@@ -92,34 +92,58 @@ function makeSampleArtifacts(): StudioArtifacts {
       modified_files: ['src/integrators.py'],
       created_files: ['src/symplectic_splitting.py'],
       diff: [
-        'diff --git a/src/integrators.py b/src/integrators.py',
+        '--- a/configs/experiment.json',
+        '+++ b/configs/experiment.json',
+        '@@ -1,2 +1,2 @@',
+        '-{"integrator": "rk4"}',
+        '+{"integrator": "yoshida4"}',
         '--- a/src/integrators.py',
         '+++ b/src/integrators.py',
         '@@ -10,2 +10,4 @@',
         ' def step_rk4(state, dt):',
         '-    return rk4(state, dt)',
         '+    return yoshida4_symplectic(state, dt)',
+        '--- /dev/null',
+        '+++ b/src/symplectic_splitting.py',
+        '@@ -0,0 +1,2 @@',
+        '+def yoshida4_symplectic(state, dt):',
+        '+    return state',
       ].join('\n'),
       chart_series: [
         {
           id: 'energy-drift',
-          title: '长时能量漂移对比 (Euler vs RK4 vs Yoshida-4)',
-          unit: 'energy_units',
+          title: '长时能量漂移对比（规则 vs 混沌相区）',
+          unit: 'ΔH',
           scale: 'log',
           lower_is_better: true,
           groups: [
             {
-              label: '混沌轨道 (E=1/8)',
+              label: '混沌相区 (E=1/8)',
               bars: [
-                { label: 'Explicit Euler', value: 1e6, role: 'baseline' },
-                { label: 'Classical RK4', value: 3.81e-5, role: 'control' },
-                { label: 'Yoshida-4', value: 3.11e-6, role: 'candidate' },
+                { label: 'RK4 (4阶非辛)', value: 3.8143e-5, role: 'baseline' },
+                { label: 'Yoshida-4 (4阶辛分裂)', value: 3.1062e-6, role: 'candidate' },
               ],
             },
           ],
           callouts: [
-            { label: '混沌漂移降幅', value: '12.28x' },
-            { label: 'Liouville 误差', value: '8.58e-12' },
+            { label: '混沌相区漂移降幅', value: '12.3×' },
+            { label: 'Liouville 体积精度提升', value: '>6,000×' },
+          ],
+        },
+        {
+          id: 'liouville_and_control',
+          title: '相空间体积守恒误差 |det(J)-1|',
+          unit: '误差',
+          scale: 'log',
+          lower_is_better: true,
+          groups: [
+            {
+              label: 'Liouville 体积误差',
+              bars: [
+                { label: 'RK4 (4阶非辛)', value: 5.3778e-8, role: 'baseline' },
+                { label: 'Yoshida-4 (4阶辛分裂)', value: 8.5774e-12, role: 'candidate' },
+              ],
+            },
           ],
         },
       ],
@@ -268,7 +292,7 @@ describe('Popper Desktop Studio v2', () => {
     expect(screen.getByText('你想探索什么科学问题？')).toBeTruthy()
 
     // 1-click Hénon–Heiles preset launch
-    fireEvent.click(screen.getByRole('button', { name: /物理动力学：Hénon–Heiles 辛结构机理验证/i }))
+    fireEvent.click(screen.getByRole('button', { name: /Hénon.?Heiles/i }))
     expect(onLaunch).toHaveBeenCalledWith(expect.objectContaining({ preset: 'henon_heiles' }))
 
     // Native Electron folder picker populates repo path
@@ -361,7 +385,7 @@ describe('Popper Desktop Studio v2', () => {
     const onRunAction = vi.fn()
     const onInspect = vi.fn<(item: InspectorItem) => void>()
 
-    // 1. Literature tab
+    // 1. Literature tab (humanized status, zero raw proposed_unregistered)
     const { rerender } = render(
       <StudioArtifactCanvas
         artifacts={artifacts}
@@ -373,11 +397,13 @@ describe('Popper Desktop Studio v2', () => {
       />,
     )
     expect(screen.getByText('预注册研究章程')).toBeTruthy()
+    expect(screen.getByText('待预登记草案')).toBeTruthy()
+    expect(screen.queryByText('proposed_unregistered')).toBeNull()
     expect(screen.getByText('Symplectic Recurrent Neural Networks')).toBeTruthy()
     fireEvent.click(screen.getByText(/Symplectic integrators respect conserved quantities/i))
     expect(onInspect).toHaveBeenCalledWith(expect.objectContaining({ kind: 'ft', id: 'FT-fe489fc5df94cf52' }))
 
-    // 2. Experiment tab (SVG bar chart + unified diff viewer + reveal worktree)
+    // 2. Experiment tab (2 separated log SVG charts + headline KPI strip + 3-file Git diff cards)
     rerender(
       <StudioArtifactCanvas
         artifacts={artifacts}
@@ -389,10 +415,15 @@ describe('Popper Desktop Studio v2', () => {
       />,
     )
     expect(screen.getByRole('img', { name: /长时能量漂移对比/i })).toBeTruthy()
-    expect(screen.getByText('12.28x')).toBeTruthy()
-    expect(screen.getByTestId('unified-diff-viewer').textContent).toContain('yoshida4_symplectic')
+    expect(screen.getByRole('img', { name: /相空间体积守恒误差/i })).toBeTruthy()
+    expect(screen.getByTestId('experiment-kpi-strip').textContent).toContain('12.3×')
+    expect(screen.getByText('8.58×10⁻¹²')).toBeTruthy()
+    const diffFileCards = screen.getAllByTestId('diff-file-card')
+    expect(diffFileCards.length).toBe(3)
+    expect(screen.getByTestId('unified-diff-viewer').textContent).toContain('configs/experiment.json')
+    expect(screen.getByTestId('unified-diff-viewer').textContent).toContain('src/symplectic_splitting.py')
 
-    // 3. Mechanism tab (Causal DAG + 4-class matrix + collapsible cryptographic credentials)
+    // 3. Mechanism tab (Causal DAG with Unicode math + 2x2 grid + humanized verdict + collapsible credentials)
     rerender(
       <StudioArtifactCanvas
         artifacts={artifacts}
@@ -404,11 +435,12 @@ describe('Popper Desktop Studio v2', () => {
       />,
     )
     const dag = screen.getByRole('img', { name: /因果机制图谱/i })
-    expect(Array.from(dag.querySelectorAll('text')).some((el) => (el.textContent ?? '').includes('O(dt^5)'))).toBe(true)
-    expect(screen.getByTestId('canvas-mechanism-verdict').textContent).toContain('机理已证实')
+    expect(Array.from(dag.querySelectorAll('text')).some((el) => (el.textContent ?? '').includes('O(Δt⁵)'))).toBe(true)
+    expect(screen.getByTestId('battery-2x2-grid').children.length).toBe(4)
+    expect(screen.getByTestId('canvas-mechanism-verdict').textContent).toContain('测试干预内机理获实证')
     expect(screen.getByText('加密验真凭证')).toBeTruthy()
 
-    // 4. Paper tab (Rendered markdown + 4-col |det(J)-1| table + LaTeX toggle + verify/review/revealPath)
+    // 4. Paper tab (Rendered markdown + superscript pills + 4-col |det(J)-1| table + syntax-highlighted LaTeX + revealPath)
     rerender(
       <StudioArtifactCanvas
         artifacts={artifacts}
@@ -426,6 +458,8 @@ describe('Popper Desktop Studio v2', () => {
       'Chaotic Drift',
       'Liouville |det(J)-1|',
     ])
+    expect(screen.getByText('红队审稿通过')).toBeTruthy()
+    expect(screen.queryByText('accept_verified')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '重新离线验真' }))
     expect(onRunAction).toHaveBeenCalledWith('verify_paper', '重新离线验真论文')
 
@@ -436,7 +470,8 @@ describe('Popper Desktop Studio v2', () => {
     expect(revealPath).toHaveBeenCalledWith('C:\\repo\\paper_out')
 
     fireEvent.click(screen.getByRole('tab', { name: 'LaTeX 源码' }))
-    expect(screen.getByLabelText('LaTeX 源码预览').textContent).toContain('\\documentclass{article}')
+    const latexViewer = screen.getByTestId('latex-syntax-viewer')
+    expect(latexViewer.textContent).toContain('\\documentclass{article}')
   })
 
   it('ExperimentCharts renders graceful placeholder when experiment artifact is null', () => {

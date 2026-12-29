@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type {
-  StudioActionKind,
-  StudioArtifacts,
-  StudioArtifactTab,
-  StudioEvent,
-  StudioSessionMeta,
+import {
+  formatSci,
+  humanizeStatus,
+  type StudioActionKind,
+  type StudioArtifacts,
+  type StudioArtifactTab,
+  type StudioEvent,
+  type StudioSessionMeta,
 } from '../apiStudio'
 import type { InspectorItem } from '../workbench'
 import { Markdown } from './Markdown'
@@ -38,11 +40,23 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 function eventData(ev: StudioEvent): Record<string, unknown> {
-  return asRecord(ev.data ?? ev.payload)
+  return asRecord(ev?.data ?? ev?.payload)
 }
 
 function str(value: unknown, fallback = ''): string {
-  return typeof value === 'string' ? value : fallback
+  return typeof value === 'string' && value.trim() ? value : fallback
+}
+
+function numOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+const RAW_ENUM_TOKEN_RE =
+  /\b(mechanistically_corroborated_within_tested_interventions|mechanistically_corroborated|confounded_or_unidentified|mechanistically_refuted|insufficient_evidence|approved_for_dev|accept_verified|revise_and_resubmit|reject_unverified|proposed_unregistered|registered_independent_confirmation|single_scientific_authority|local_deterministic|llm_connected)\b/g
+
+function humanizeInline(text: string): string {
+  if (!text) return text
+  return text.replace(RAW_ENUM_TOKEN_RE, (token) => humanizeStatus(token, token))
 }
 
 function formatTime(iso?: string): string {
@@ -69,34 +83,46 @@ export function StudioStream({
   const [draft, setDraft] = useState('')
   const composing = useRef(false)
   const feedRef = useRef<HTMLDivElement>(null)
+  const approvalCardRef = useRef<HTMLElement>(null)
   const followRef = useRef(true)
+
+  const safeEvents = Array.isArray(events) ? events : []
+  const safeArtifacts = artifacts ?? {}
 
   useEffect(() => {
     setApprovalNote('')
     setDraft('')
     setExpandedSteps({})
-  }, [session.session_id])
+  }, [session?.session_id])
 
   useEffect(() => {
     if (followRef.current && feedRef.current) {
       feedRef.current.scrollTop = feedRef.current.scrollHeight
     }
-  }, [events.length, session.status])
+  }, [safeEvents.length, session?.status])
+
+  useEffect(() => {
+    if (session?.status === 'awaiting_approval') {
+      requestAnimationFrame(() => {
+        approvalCardRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+      })
+    }
+  }, [session?.status, safeEvents.length])
 
   const completedSteps = useMemo(() => {
     const done = new Set<string>()
-    for (const ev of events) {
-      if (ev.type === 'step_completed') {
+    for (const ev of safeEvents) {
+      if (ev?.type === 'step_completed') {
         const key = ev.step ?? str(eventData(ev).step)
         if (key) done.add(key)
       }
     }
     return done
-  }, [events])
+  }, [safeEvents])
 
   const approvalResolved = useMemo(
-    () => events.some((ev) => ev.type === 'approval_resolved') || session.status !== 'awaiting_approval',
-    [events, session.status],
+    () => safeEvents.some((ev) => ev?.type === 'approval_resolved') || session?.status !== 'awaiting_approval',
+    [safeEvents, session?.status],
   )
 
   const toggleStep = (seq: number) => {
@@ -110,7 +136,7 @@ export function StudioStream({
     await onSendMessage(text, 'ask')
   }
 
-  const hasPaper = Boolean(artifacts.paper)
+  const hasPaper = Boolean(safeArtifacts.paper)
 
   return (
     <section className="studio-stream-shell" aria-label="实时研究流">
@@ -125,15 +151,16 @@ export function StudioStream({
       >
         <div className="studio-stream-column">
           <article className="studio-user-prompt">
-            <div>{session.prompt}</div>
+            <div>{session?.prompt ?? ''}</div>
             <div className="studio-user-prompt-meta">
-              <span>{session.title || session.preset}</span>
-              {session.repo_path && <span>· {session.repo_path}</span>}
-              <span>· {formatTime(session.created_at)}</span>
+              <span>{session?.title || humanizeStatus(session?.preset)}</span>
+              {session?.repo_path && <span>· {session.repo_path}</span>}
+              {session?.created_at && <span>· {formatTime(session.created_at)}</span>}
             </div>
           </article>
 
-          {events.map((ev) => {
+          {safeEvents.map((ev) => {
+            if (!ev) return null
             const payload = eventData(ev)
             const timeText = formatTime(ev.timestamp)
 
@@ -142,11 +169,11 @@ export function StudioStream({
               if (ev.type === 'step_started' && stepKey && completedSteps.has(stepKey)) {
                 return null
               }
-              const isRunning = ev.type === 'step_started' && session.status === 'running'
+              const isRunning = ev.type === 'step_started' && session?.status === 'running'
               const isOpen = Boolean(expandedSteps[ev.seq])
-              const title = ev.title || str(payload.title) || str(payload.label) || stepKey || '研究步骤'
-              const summary = ev.summary || str(payload.summary) || str(payload.message)
-              const detail = str(payload.detail)
+              const title = humanizeInline(ev.title || str(payload.title) || str(payload.label) || stepKey || '研究步骤')
+              const summary = humanizeInline(ev.summary || str(payload.summary) || str(payload.message))
+              const detail = humanizeInline(str(payload.detail))
               return (
                 <div key={ev.seq} className={`studio-step-card ${isRunning ? 'running' : ''}`}>
                   <button
@@ -171,11 +198,27 @@ export function StudioStream({
             }
 
             if (ev.type === 'literature_ready') {
-              const litStats = asRecord(asRecord(artifacts.literature).stats)
-              const paperCount = Number(payload.paper_count ?? litStats.papers ?? litStats.paper_count ?? 0)
-              const contradictionCount = Number(payload.contradiction_count ?? litStats.contradictions ?? 0)
-              const gapCount = Number(payload.gap_count ?? litStats.knowledge_gaps ?? 0)
-              const quarantined = Number(payload.quarantined_count ?? litStats.quarantined ?? 0)
+              const litArt = asRecord(safeArtifacts.literature)
+              const litStats = asRecord(payload.stats ?? litArt.stats)
+              const papersArr = Array.isArray(litArt.papers) ? litArt.papers : []
+              const contradictionsArr = Array.isArray(litArt.contradictions) ? litArt.contradictions : []
+              const gapsArr = Array.isArray(litArt.knowledge_gaps) ? litArt.knowledge_gaps : []
+              const paperCount = numOr(
+                payload.paper_count ?? litStats.paper_count ?? litStats.papers,
+                papersArr.length,
+              )
+              const contradictionCount = numOr(
+                payload.contradiction_count ?? litStats.contradiction_count ?? litStats.contradictions,
+                contradictionsArr.length,
+              )
+              const gapCount = numOr(
+                payload.gap_count ?? litStats.gap_count ?? litStats.knowledge_gaps,
+                gapsArr.length,
+              )
+              const quarantined = numOr(
+                payload.quarantined_count ?? litStats.quarantined_count ?? litStats.quarantined,
+                0,
+              )
               return (
                 <div key={ev.seq} className="studio-callout-card">
                   <div className="studio-callout-head">
@@ -197,10 +240,10 @@ export function StudioStream({
             }
 
             if (ev.type === 'approval_required') {
-              const charter = asRecord(payload.charter ?? artifacts.charter)
+              const charter = asRecord(payload.charter ?? safeArtifacts.charter)
               const question = str(
                 charter.research_question ?? charter.question ?? payload.research_question,
-                session.prompt,
+                session?.prompt ?? '',
               )
               const hypothesis = str(
                 charter.primary_hypothesis ?? charter.hypothesis ?? charter.title ?? payload.hypothesis,
@@ -211,10 +254,11 @@ export function StudioStream({
                 '若确认集效应量未跨过预注册阈值或守恒律失效，则判定反驳。',
               )
               const metric = str(charter.primary_metric ?? payload.metric, '冻结评估器主指标')
-              const isWaiting = session.status === 'awaiting_approval' && !approvalResolved
+              const isWaiting = session?.status === 'awaiting_approval' && !approvalResolved
               return (
                 <section
                   key={ev.seq}
+                  ref={isWaiting ? approvalCardRef : undefined}
                   className={`studio-approval-card ${isWaiting ? '' : 'resolved'}`}
                   aria-label="预注册研究章程审批"
                 >
@@ -228,7 +272,7 @@ export function StudioStream({
                     </span>
                   </div>
 
-                  <p className="muted" style={{ fontSize: 12.5 }}>
+                  <p className="muted" style={{ fontSize: 12.5, lineHeight: 1.6 }}>
                     批准后将冻结评估器与确认集边界，启动五角色学术辩论、隔离沙箱演化与独立验证；群体讨论无权解锁确认集。
                   </p>
 
@@ -294,11 +338,21 @@ export function StudioStream({
 
             if (ev.type === 'swarm_envelope') {
               const env = asRecord(payload.envelope ?? payload)
+              const inner = asRecord(env.payload)
               const roleKey = str(env.role ?? payload.role, 'theorist').toLowerCase()
-              const roleMeta = ROLE_LABELS[roleKey] ?? { zh: roleKey, en: roleKey, cls: 'neutral' }
+              const roleMeta = ROLE_LABELS[roleKey] ?? { zh: humanizeStatus(roleKey), en: roleKey, cls: 'neutral' }
               const round = env.round != null ? Number(env.round) : payload.round != null ? Number(payload.round) : null
-              const content = str(env.content ?? env.summary ?? env.message ?? payload.summary ?? ev.summary)
-              const blocking = Boolean(env.blocking ?? payload.blocking)
+              const content = str(
+                env.content ??
+                  inner.summary ??
+                  inner.statement ??
+                  inner.reason ??
+                  env.summary ??
+                  env.message ??
+                  payload.summary ??
+                  ev.summary,
+              )
+              const blocking = Boolean(env.blocking ?? inner.blocking ?? payload.blocking)
               const envelopeId = str(env.envelope_id ?? payload.envelope_id ?? ev.event_id, `ENV-${ev.seq}`)
               return (
                 <article
@@ -321,7 +375,7 @@ export function StudioStream({
                         title: `${roleMeta.zh} · 第 ${round ?? 1} 轮`,
                         round,
                         role: roleKey,
-                        stance: str(env.stance ?? payload.stance) || null,
+                        stance: str(env.stance ?? inner.stance ?? payload.stance) || null,
                         content,
                         envelopeSha256: str(env.envelope_sha256 ?? payload.envelope_sha256) || null,
                         parentSha256: str(env.parent_sha256 ?? payload.parent_sha256) || null,
@@ -338,9 +392,11 @@ export function StudioStream({
             }
 
             if (ev.type === 'experiment_ready') {
-              const exp = artifacts.experiment ?? asRecord(payload.experiment ?? payload)
+              const exp = safeArtifacts.experiment ?? asRecord(payload.experiment ?? payload)
               const series = Array.isArray(exp.chart_series) ? exp.chart_series : []
-              const callouts = series.flatMap((s) => (Array.isArray(s.callouts) ? s.callouts : [])).slice(0, 3)
+              const callouts = series
+                .flatMap((s) => (s && Array.isArray(s.callouts) ? s.callouts : []))
+                .slice(0, 3)
               const modified = Array.isArray(exp.modified_files) ? exp.modified_files.length : 0
               const created = Array.isArray(exp.created_files) ? exp.created_files.length : 0
               return (
@@ -358,7 +414,7 @@ export function StudioStream({
                     {callouts.map((c, idx) => (
                       <div key={idx} className="studio-callout-metric">
                         <span>{c.label}</span>
-                        <strong>{c.value}</strong>
+                        <strong>{typeof c.value === 'number' ? formatSci(c.value) : String(c.value)}</strong>
                       </div>
                     ))}
                     <div className="studio-callout-metric">
@@ -375,16 +431,22 @@ export function StudioStream({
             }
 
             if (ev.type === 'mechanism_ready') {
-              const mech = asRecord(artifacts.mechanism ?? payload.mechanism ?? payload)
+              const mech = asRecord(safeArtifacts.mechanism ?? payload.mechanism ?? payload)
               const verdict = asRecord(mech.verdict)
-              const status = str(verdict.status ?? payload.verdict_status, 'corroborated')
+              const rawStatus = str(verdict.status ?? payload.verdict_status, 'corroborated')
+              const tone =
+                rawStatus.includes('corroborated') || rawStatus === 'supported'
+                  ? 'ok'
+                  : rawStatus.includes('refuted')
+                    ? 'bad'
+                    : 'warn'
               return (
                 <div key={ev.seq} className="studio-callout-card">
                   <div className="studio-callout-head">
                     <strong>{ev.title || str(payload.title) || '因果机理图谱与四类鉴别检验完成'}</strong>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                      <span className={`status-pill ${status === 'corroborated' || status === 'supported' ? 'ok' : status === 'refuted' ? 'bad' : 'warn'}`}>
-                        {status}
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                      <span className={`status-pill ${tone}`}>
+                        {humanizeStatus(rawStatus)}
                       </span>
                       <button type="button" className="mini" onClick={() => onOpenCanvasTab('mechanism')}>
                         查看因果图 ↗
@@ -399,14 +461,14 @@ export function StudioStream({
             }
 
             if (ev.type === 'paper_ready') {
-              const paper = asRecord(artifacts.paper ?? payload.paper ?? payload)
+              const paper = asRecord(safeArtifacts.paper ?? payload.paper ?? payload)
               const verification = asRecord(paper.verification)
               const ok = verification.ok !== false
               return (
                 <div key={ev.seq} className="studio-callout-card">
                   <div className="studio-callout-head">
                     <strong>{ev.title || str(payload.title) || '带证明论文编译与离线验真完成'}</strong>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                       <span className={`status-pill ${ok ? 'ok' : 'bad'}`}>
                         {ok ? '离线验真通过' : '存在未通过项'}
                       </span>
@@ -462,7 +524,7 @@ export function StudioStream({
             return null
           })}
 
-          {session.status === 'running' && (
+          {session?.status === 'running' && (
             <div className="agent-working" role="status">
               <span className="pulse-dot" />
               <span>{session.current_step ? `正在执行：${session.current_step}…` : '正在实时推进科研流程…'}</span>

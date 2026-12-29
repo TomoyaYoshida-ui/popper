@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { fetchRevision, type RevisionDetail } from '../api'
+import { formatSci, humanizeStatus } from '../apiStudio'
 import type { InspectorItem } from '../workbench'
 import { WorkbenchIcon } from './WorkbenchIcon'
 
@@ -19,6 +20,26 @@ const KIND_META: Record<InspectorItem['kind'], { tag: string; label: string }> =
   mechanism: { tag: 'MECH', label: '因果机制验证' },
   paper: { tag: 'PAPER', label: '证明论文产物' },
   swarm_envelope: { tag: 'SWARM', label: '群体辩论信封' },
+}
+
+function asObj(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {}
+}
+
+function asStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return value
+    .map((entry) => {
+      if (typeof entry === 'string') return entry
+      if (entry && typeof entry === 'object') {
+        const rec = entry as Record<string, unknown>
+        return String(rec.statement ?? rec.summary ?? rec.detail ?? rec.reason ?? rec.id ?? '')
+      }
+      return ''
+    })
+    .filter(Boolean)
 }
 
 function renderDiffLines(diff: string) {
@@ -71,7 +92,7 @@ export function InspectorDrawer({ item, onClose, onSelectItem }: InspectorDrawer
 
   if (!item) return null
 
-  const meta = KIND_META[item.kind]
+  const meta = KIND_META[item.kind] ?? { tag: 'ITEM', label: '证据详情' }
   const copyId = () => {
     void navigator.clipboard?.writeText(item.id).then(() => {
       setCopied(true)
@@ -123,17 +144,23 @@ export function InspectorDrawer({ item, onClose, onSelectItem }: InspectorDrawer
               <div className="inspector-kpi">
                 <span>观测值</span>
                 <strong className="tabular-nums">
-                  {item.value != null ? String(item.value) : '—'}
+                  {typeof item.value === 'number'
+                    ? formatSci(item.value)
+                    : item.value != null
+                      ? String(item.value)
+                      : '—'}
                   {item.unit ? ` ${item.unit}` : ''}
                 </strong>
               </div>
               <div className="inspector-kpi">
                 <span>不确定度</span>
-                <strong className="tabular-nums">{item.uncertainty != null ? `±${item.uncertainty}` : '—'}</strong>
+                <strong className="tabular-nums">
+                  {item.uncertainty != null ? `±${formatSci(item.uncertainty)}` : '—'}
+                </strong>
               </div>
             </div>
             <dl className="inspector-facts">
-              <div><dt>Scope</dt><dd><code>{item.scope ?? '—'}</code></dd></div>
+              <div><dt>适用范围</dt><dd>{humanizeStatus(item.scope)}</dd></div>
               <div><dt>Run</dt><dd><code>{item.runId ?? '—'}</code></dd></div>
               <div><dt>制品 SHA-256</dt><dd><code className="hash-mono">{item.artifactSha256 ?? '—'}</code></dd></div>
               <div>
@@ -279,16 +306,22 @@ export function InspectorDrawer({ item, onClose, onSelectItem }: InspectorDrawer
         {item.kind === 'claim' && (
           <>
             <div className="inspector-pills">
-              {item.liveness && <span className={`status-pill ${item.liveness === 'valid' ? 'ok' : item.liveness.startsWith('invalidated') || item.liveness === 'integrity_locked' ? 'bad' : 'warn'}`}>{item.liveness}</span>}
-              {item.scientificStatus && <span className="status-pill neutral">{item.scientificStatus}</span>}
+              {item.liveness && (
+                <span className={`status-pill ${item.liveness === 'valid' ? 'ok' : item.liveness.startsWith('invalidated') || item.liveness === 'integrity_locked' ? 'bad' : 'warn'}`}>
+                  {humanizeStatus(item.liveness)}
+                </span>
+              )}
+              {item.scientificStatus && (
+                <span className="status-pill neutral">{humanizeStatus(item.scientificStatus)}</span>
+              )}
             </div>
             {item.compiledSentence && (
               <p className="inspector-prose">{item.compiledSentence}</p>
             )}
             <dl className="inspector-facts">
               {item.effectDisplay && <div><dt>效应量</dt><dd className="tabular-nums"><code>{item.effectDisplay}</code></dd></div>}
-              {item.ci95 && <div><dt>95% CI</dt><dd className="tabular-nums"><code>[{item.ci95.join(', ')}]</code></dd></div>}
-              {item.scope && <div><dt>适用范围</dt><dd>{item.scope}</dd></div>}
+              {item.ci95 && <div><dt>95% CI</dt><dd className="tabular-nums"><code>[{item.ci95.map((n) => formatSci(n)).join(', ')}]</code></dd></div>}
+              {item.scope && <div><dt>适用范围</dt><dd>{humanizeStatus(item.scope)}</dd></div>}
             </dl>
             {item.observationRefs && item.observationRefs.length > 0 && (
               <div className="inspector-section">
@@ -321,10 +354,10 @@ export function InspectorDrawer({ item, onClose, onSelectItem }: InspectorDrawer
         {item.kind === 'mechanism' && (
           <>
             <div className="inspector-pills">
-              {item.nodeRole && <span className="status-pill neutral">{item.nodeRole}</span>}
+              {item.nodeRole && <span className="status-pill neutral">{humanizeStatus(item.nodeRole)}</span>}
               {item.verdictStatus && (
-                <span className={`status-pill ${item.verdictStatus === 'corroborated' || item.verdictStatus === 'supported' ? 'ok' : item.verdictStatus === 'refuted' ? 'bad' : 'warn'}`}>
-                  {item.verdictStatus}
+                <span className={`status-pill ${item.verdictStatus.includes('corroborated') || item.verdictStatus === 'supported' ? 'ok' : item.verdictStatus.includes('refuted') ? 'bad' : 'warn'}`}>
+                  {humanizeStatus(item.verdictStatus)}
                 </span>
               )}
             </div>
@@ -350,7 +383,9 @@ export function InspectorDrawer({ item, onClose, onSelectItem }: InspectorDrawer
                   {item.verificationOk ? '离线验真通过' : '验真失败'}
                 </span>
               )}
-              {item.peerReviewDecision && <span className="status-pill neutral">{item.peerReviewDecision}</span>}
+              {item.peerReviewDecision && (
+                <span className="status-pill neutral">{humanizeStatus(item.peerReviewDecision)}</span>
+              )}
             </div>
             <dl className="inspector-facts">
               {item.manifestSha256 && <div><dt>Manifest SHA-256</dt><dd><code className="hash-mono">{item.manifestSha256}</code></dd></div>}
@@ -362,21 +397,105 @@ export function InspectorDrawer({ item, onClose, onSelectItem }: InspectorDrawer
           </>
         )}
 
-        {item.kind === 'swarm_envelope' && (
-          <>
-            <div className="inspector-pills">
-              {item.round != null && <span className="status-pill neutral tabular-nums">Round {item.round}</span>}
-              {item.role && <span className="status-pill neutral">{item.role}</span>}
-              {item.blocking && <span className="status-pill bad">Blocking Skeptic</span>}
-              {item.stance && <span className="status-pill neutral">{item.stance}</span>}
-            </div>
-            {item.content && <p className="inspector-prose">{item.content}</p>}
-            <dl className="inspector-facts">
-              {item.envelopeSha256 && <div><dt>Envelope SHA-256</dt><dd><code className="hash-mono">{item.envelopeSha256}</code></dd></div>}
-              {item.parentSha256 && <div><dt>Parent Hash</dt><dd><code className="hash-mono">{item.parentSha256}</code></dd></div>}
-            </dl>
-          </>
-        )}
+        {item.kind === 'swarm_envelope' && (() => {
+          const rawObj = asObj(item.raw)
+          const innerPayload = asObj(rawObj.payload ?? rawObj)
+          const primaryText =
+            item.content?.trim() ||
+            String(
+              innerPayload.summary ??
+                innerPayload.statement ??
+                innerPayload.reason ??
+                innerPayload.rationale ??
+                innerPayload.proposal ??
+                rawObj.summary ??
+                '',
+            ).trim()
+          const reason =
+            typeof innerPayload.reason === 'string' && innerPayload.reason.trim() !== primaryText
+              ? innerPayload.reason.trim()
+              : ''
+          const remediation =
+            typeof innerPayload.required_remediation === 'string'
+              ? innerPayload.required_remediation.trim()
+              : typeof rawObj.required_remediation === 'string'
+                ? rawObj.required_remediation.trim()
+                : ''
+          const findings = [
+            ...asStringList(innerPayload.findings),
+            ...asStringList(innerPayload.objections),
+            ...asStringList(innerPayload.recommendations),
+            ...asStringList(rawObj.findings),
+          ]
+          const claimIds = [
+            ...asStringList(innerPayload.claim_ids),
+            ...asStringList(innerPayload.evidence_refs),
+            ...asStringList(rawObj.claim_ids),
+          ]
+          const tauEff = innerPayload.tau_eff ?? rawObj.tau_eff
+          const budgetLeft = innerPayload.budget_remaining ?? rawObj.budget_remaining
+
+          return (
+            <>
+              <div className="inspector-pills">
+                {item.round != null && <span className="status-pill neutral tabular-nums">第 {item.round} 轮</span>}
+                {item.role && <span className="status-pill neutral">{humanizeStatus(item.role)}</span>}
+                {item.blocking && <span className="status-pill bad">Blocking Skeptic</span>}
+                {item.stance && <span className="status-pill neutral">{humanizeStatus(item.stance)}</span>}
+              </div>
+
+              {primaryText && (
+                <div className="inspector-section">
+                  <div className="inspector-section-title">核心观点与论证</div>
+                  <p className="inspector-prose">{primaryText}</p>
+                </div>
+              )}
+
+              {reason && (
+                <div className="inspector-section">
+                  <div className="inspector-section-title">依据与理由</div>
+                  <p className="inspector-prose">{reason}</p>
+                </div>
+              )}
+
+              {remediation && (
+                <div className="inspector-alert warn">
+                  <strong>要求的修正措施：</strong>
+                  <div style={{ marginTop: 4 }}>{remediation}</div>
+                </div>
+              )}
+
+              {findings.length > 0 && (
+                <div className="inspector-section">
+                  <div className="inspector-section-title">关键发现与核查项</div>
+                  <ul className="inspector-list">
+                    {findings.map((entry, idx) => <li key={idx}>{entry}</li>)}
+                  </ul>
+                </div>
+              )}
+
+              {claimIds.length > 0 && (
+                <div className="inspector-section">
+                  <div className="inspector-section-title">引用证据与声明</div>
+                  <div className="inspector-chip-row">
+                    {claimIds.map((cid) => (
+                      <span key={cid} className="ev-chip">{cid}</span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(tauEff != null || budgetLeft != null || item.envelopeSha256 || item.parentSha256) && (
+                <dl className="inspector-facts">
+                  {tauEff != null && <div><dt>统计阈值 τ_eff</dt><dd className="tabular-nums"><code>{formatSci(Number(tauEff))}</code></dd></div>}
+                  {budgetLeft != null && <div><dt>剩余预算</dt><dd className="tabular-nums"><code>{String(budgetLeft)}</code></dd></div>}
+                  {item.envelopeSha256 && <div><dt>Envelope SHA-256</dt><dd><code className="hash-mono">{item.envelopeSha256}</code></dd></div>}
+                  {item.parentSha256 && <div><dt>Parent Hash</dt><dd><code className="hash-mono">{item.parentSha256}</code></dd></div>}
+                </dl>
+              )}
+            </>
+          )
+        })()}
 
         {item.raw != null && item.kind !== 'diag' && (
           <details className="inspector-fold">

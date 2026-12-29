@@ -187,8 +187,22 @@ def test_studio_henon_heiles_live_sse_approval_and_real_artifacts(tmp_path):
         exp = final["artifacts"]["experiment"]
         assert exp["benchmark_receipt"]["passed"] is True
         assert exp["conservation_receipt"]["passed"] is True
-        assert len(exp["chart_series"]) >= 1
+        assert [s["id"] for s in exp["chart_series"]] == ["energy_drift", "liouville_and_control"]
+        assert exp["chart_series"][0]["scale"] == "log"
+        assert exp["chart_series"][1]["negative_control"]["euler_diverged"] is True
         assert "symplectic_splitting.py" in exp["diff"]
+
+        # Verify literature_ready top-level counts are populated accurately (never 0/0/0)
+        lit = final["artifacts"]["literature"]
+        assert lit["paper_count"] == 5
+        assert lit["claim_count"] == 7
+        assert lit["contradiction_count"] == 2
+        assert lit["gap_count"] >= 2
+
+        # Verify all 6 mechanism test results have distinct, specific descriptions
+        mech_results = final["artifacts"]["mechanism"]["results"]
+        assert len(mech_results) == 6
+        assert len({r["notes"] for r in mech_results}) == 6
         assert final["artifacts"]["mechanism"]["verdict"]["mechanism_status"] == (
             "mechanistically_corroborated_within_tested_interventions"
         )

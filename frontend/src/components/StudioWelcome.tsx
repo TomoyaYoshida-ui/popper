@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import type { StudioConfig, StudioPreset } from '../apiStudio'
-import { WorkbenchIcon } from './WorkbenchIcon'
+import { WorkbenchIcon, type WorkbenchIconKind } from './WorkbenchIcon'
 
 export type StudioWelcomeProps = {
   config: StudioConfig | null
@@ -12,6 +12,7 @@ export type StudioWelcomeProps = {
 
 const PRESETS: Array<{
   preset: StudioPreset
+  icon: WorkbenchIconKind
   tag: string
   title: string
   description: string
@@ -20,25 +21,28 @@ const PRESETS: Array<{
 }> = [
   {
     preset: 'henon_heiles',
+    icon: 'mechanism',
     tag: '物理动力学 · 端到端实跑',
-    title: '物理动力学：Hénon–Heiles 辛结构机理验证',
-    description: '索引 5 篇真实论文，预注册后在隔离 Git 沙箱演化数值积分器并编译可验真论文。',
+    title: 'Hénon–Heiles 辛结构验证',
+    description: '索引 5 篇真实 arXiv 论文，预注册后在隔离沙箱对比 RK4 与 Yoshida-4 并编译带证明论文。',
     prompt: '验证辛积分器（Yoshida-4）相比 RK4 与 Euler 在 Hénon–Heiles 哈密顿系统长时能量漂移与相空间保体积上的因果机理，并编译带证明论文。',
     meta: '文献 · 辩论 · 沙箱实验 · 论文',
   },
   {
     preset: 'llm_self_correction',
+    icon: 'graph',
     tag: 'AI 推理争议 · 文献与红队',
-    title: 'AI 推理争议：LLM 自我纠错文献图谱',
-    description: '索引 5 篇真实 arXiv 自我纠错论文，抽取跨论文矛盾、拦截幻觉引用并组织五角色学术辩论。',
+    title: 'LLM 自我纠错文献争议',
+    description: '索引 5 篇真实自我纠错论文，抽取跨论文矛盾、拦截幻觉引用并组织五角色学术辩论。',
     prompt: '梳理 LLM 无需外部反馈的自我纠错（Intrinsic Self-Correction）文献分歧，识别可证伪实验缺口并由红队审视统计阈值。',
     meta: '文献图谱 · 矛盾抽取 · 学术辩论',
   },
   {
     preset: 'local_repo',
+    icon: 'files',
     tag: '本地代码库 · 只读接管',
-    title: '接管本地代码库',
-    description: '选择一个本地科研代码目录，只读分析实验入口与评估脚本，起草预注册研究计划。',
+    title: '接管本地科研代码库',
+    description: '选择任意本地科研代码目录，只读分析实验入口与评估脚本，起草预注册研究计划。',
     prompt: '分析当前本地科研代码库的基线模型与评估协议，提出一条可证伪改进假说并起草预注册研究章程。',
     meta: '原生目录选择 · 严守保留集',
   },
@@ -127,7 +131,7 @@ export function StudioWelcome({
           </div>
           <h1>你想探索什么科学问题？</h1>
           <p>
-            提出假说、接管本地实验代码，或一键运行真实端到端科学验证。所有实验在独立预注册与密封确认集下推进，每个数字均可溯源。
+            提出可证伪假说、接管本地实验仓库，或一键运行真实端到端科学验证。评估器与确认集全程密封，每个数字均可回溯至原始观测。
           </p>
         </header>
 
@@ -217,7 +221,12 @@ export function StudioWelcome({
               disabled={busy}
               onClick={() => { void launchPreset(item) }}
             >
-              <span className="studio-preset-tag">{item.tag}</span>
+              <div className="studio-preset-head">
+                <span className="studio-preset-icon" aria-hidden="true">
+                  <WorkbenchIcon kind={item.icon} />
+                </span>
+                <span className="studio-preset-tag">{item.tag}</span>
+              </div>
               <strong>{item.title}</strong>
               <p>{item.description}</p>
               <span className="studio-preset-foot">
