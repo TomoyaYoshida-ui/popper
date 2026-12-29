@@ -1,6 +1,6 @@
 # Popper
 
-本地优先的计算实验决策内核（Pre-Alpha）。不是通用科研助手。能力边界见 [docs/capability-boundary.md](docs/capability-boundary.md)。验收记录见 [docs/maintenance/working-tree-verification.md](docs/maintenance/working-tree-verification.md)。
+本地优先的计算实验决策内核（Pre-Alpha）。不是通用科研助手。能力边界见 [docs/capability-boundary.md](docs/capability-boundary.md)，桌面端说明见 [desktop/README.md](desktop/README.md)。
 
 ## 默认只演示这一条
 
