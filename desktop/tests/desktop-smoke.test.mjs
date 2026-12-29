@@ -346,3 +346,12 @@ test('ensurePopperWorkspace initializes empty workspace via popper demo init and
   });
   assert.deepEqual(resExisting, { workspaceDir: 'C:\\Temp\\existing-ws', initialized: false });
 });
+
+test('shouldAutoStart triggers under Electron regardless of require.main and respects opt-out env', () => {
+  assert.equal(main.shouldAutoStart({ versions: { node: '24.0.0' }, env: {} }), false);
+  assert.equal(main.shouldAutoStart({ versions: { electron: '45.8.2' }, env: {} }), true);
+  assert.equal(
+    main.shouldAutoStart({ versions: { electron: '45.8.2' }, env: { POPPER_DESKTOP_NO_AUTOSTART: '1' } }),
+    false
+  );
+});

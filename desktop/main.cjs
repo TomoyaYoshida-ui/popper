@@ -501,11 +501,27 @@ function registerIpcHandlers({
   });
 }
 
+function logStartup(message) {
+  process.stderr.write(`[popper-desktop] ${message}\n`);
+}
+
+function shouldAutoStart(proc = process) {
+  return Boolean(
+    proc &&
+    proc.versions &&
+    proc.versions.electron &&
+    (!proc.env || proc.env.POPPER_DESKTOP_NO_AUTOSTART !== '1')
+  );
+}
+
 function startDesktopApp() {
   const { app, BrowserWindow, dialog, ipcMain, shell } = require('electron');
 
+  logStartup(`starting Popper Desktop v${pkg.version} (electron ${process.versions.electron})`);
+
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
+    logStartup('another instance is already running; exiting duplicate instance');
     app.quit();
     return;
   }
@@ -523,6 +539,7 @@ function startDesktopApp() {
       return;
     }
     backendKilled = true;
+    logStartup(`terminating backend process tree (pid=${backendChild.pid})`);
     killProcessTree(backendChild.pid);
     backendChild = null;
   };
@@ -571,10 +588,15 @@ function startDesktopApp() {
   app.whenReady().then(async () => {
     try {
       const paths = resolvePopperPaths();
-      ensurePopperWorkspace({
+      logStartup(`workspace=${paths.workspaceDir} bin=${paths.popperBin} showcase=${paths.showcaseAvailable}`);
+
+      const wsRes = ensurePopperWorkspace({
         workspaceDir: paths.workspaceDir,
         popperBin: paths.popperBin,
       });
+      if (wsRes.initialized) {
+        logStartup(`initialized new Popper workspace at ${wsRes.workspaceDir}`);
+      }
 
       const port = await findFreePort('127.0.0.1');
       const backendUrl = `http://127.0.0.1:${port}`;
@@ -593,6 +615,7 @@ function startDesktopApp() {
       const { child, getLogs } = spawnPopperBackend(launchSpec);
       backendChild = child;
       backendKilled = false;
+      logStartup(`spawned backend pid=${child.pid} url=${backendUrl}`);
 
       await pollBackendReady({
         baseUrl: backendUrl,
@@ -601,6 +624,7 @@ function startDesktopApp() {
         child,
         getLogs,
       });
+      logStartup(`backend ready at ${backendUrl}/api/session`);
 
       mainWindow = new BrowserWindow(buildWindowOptions(path.join(__dirname, 'preload.cjs')));
 
@@ -628,6 +652,7 @@ function startDesktopApp() {
 
       mainWindow.once('ready-to-show', () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
+          logStartup('window ready-to-show; presenting Popper Desktop');
           mainWindow.show();
         }
       });
@@ -638,9 +663,11 @@ function startDesktopApp() {
       });
 
       await mainWindow.loadURL(backendUrl);
+      logStartup(`loaded ${backendUrl}`);
     } catch (err) {
       cleanupBackend();
       const message = err && err.message ? err.message : String(err);
+      logStartup(`startup failed: ${message}`);
       dialog.showErrorBox(
         'Popper Desktop 启动失败',
         `无法启动本地 Popper 后端服务。\n\n${message}`
@@ -652,6 +679,7 @@ function startDesktopApp() {
 
 module.exports = {
   TITLEBAR_DEFAULT_HEIGHT,
+  shouldAutoStart,
   assertSafeHttpsUrl,
   validateRevealPath,
   validateTitleBarTheme,
@@ -668,6 +696,6 @@ module.exports = {
   registerIpcHandlers,
 };
 
-if (require.main === module && process.versions && process.versions.electron) {
+if (shouldAutoStart()) {
   startDesktopApp();
 }
