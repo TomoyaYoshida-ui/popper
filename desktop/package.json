@@ -1,0 +1,14 @@
+{
+  "name": "popper-desktop",
+  "version": "0.1.0",
+  "description": "Popper Desktop — Native Windows scientific research workbench shell",
+  "private": true,
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test tests/desktop-smoke.test.mjs"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2"
+  }
+}

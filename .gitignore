@@ -30,6 +30,8 @@ __pycache__/
 # ---- 构建产物与依赖 ----
 node_modules/
 dist/
+desktop/node_modules/
+desktop/dist/
 build/
 /wheelhouse/
 /sdist-house/

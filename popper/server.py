@@ -1388,6 +1388,33 @@ class Workstation(ThreadingHTTPServer):
     def workbench_m12_paper_payload(self):
         return self._service('workbench_m8_m12').dispatch('workbench_m12_paper_payload')
 
+    def studio_get_config(self):
+        return self._service('studio_engine').dispatch('studio_get_config')
+
+    def studio_set_config(self, payload):
+        return self._service('studio_engine').dispatch('studio_set_config', payload)
+
+    def studio_test_config(self, payload=None):
+        return self._service('studio_engine').dispatch('studio_test_config', payload)
+
+    def studio_list_sessions(self):
+        return self._service('studio_engine').dispatch('studio_list_sessions')
+
+    def studio_create_session(self, payload):
+        return self._service('studio_engine').dispatch('studio_create_session', payload)
+
+    def studio_get_session(self, session_id):
+        return self._service('studio_engine').dispatch('studio_get_session', session_id)
+
+    def studio_approve_session(self, session_id, payload):
+        return self._service('studio_engine').dispatch('studio_approve_session', session_id, payload)
+
+    def studio_post_message(self, session_id, payload):
+        return self._service('studio_engine').dispatch('studio_post_message', session_id, payload)
+
+    def studio_session_object(self, session_id):
+        return self._service('studio_engine').dispatch('_get_session', session_id)
+
 
 class Handler(BaseHTTPRequestHandler):
     def _handle_provider_config(self, method, route):

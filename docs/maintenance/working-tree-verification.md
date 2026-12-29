@@ -341,6 +341,27 @@
 | 前端全量 `cd frontend && npm test`（vitest run，含 WCAG AA 对比度测试） | **31 files / 199 tests passed**（**0 failed**，8.24s）。 |
 | 前端生产构建 `cd frontend && npm run build`（`tsc -b && vite build`） | 退出码 `0`（**0 errors**，25.81s）。 |
 
+---
+
+## 2026-12-27：Popper Desktop 原生 Electron 桌面端、实时 SSE 研究引擎与 Studio v2 科学界面验收
+
+**实现范围**（分支 `autopilot`，基于 `fc1e099`；`scientific_authority.py` / `scientific_execution.py` / `research.sqlite` schema 全程零改动）：
+
+- **后端实时研究会话引擎**（`popper/services/studio_engine.py`、`http_routes.py`、`server.py`、`tests/test_studio_engine.py`）：
+  - 新增 `/api/v1/studio/{config,config/test,sessions,sessions/<id>,sessions/<id>/stream,approve,message}` 端点，支持真实 SSE 事件流、内联预注册宪章审批闸、真实 M8→M10→M9→M11→M12 端到端实时执行、零密钥回显模型配置与禁止路径拦截（保持 `confirmation_unlocked=False`）。
+- **原生 Electron 桌面端**（`desktop/`：`package.json`、`main.cjs`、`preload.cjs`、`start-popper-desktop.ps1`、`README.md`、`tests/desktop-smoke.test.mjs`、`.gitignore`）：
+  - 无边框 Obsidian 窗口（`titleBarStyle: 'hidden'`、`titleBarOverlay`、`contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`）、自动托管 Python 后端生命周期与 Windows `taskkill /T /F` 进程树清理，以及受限原生 IPC（`selectDirectory`、仅 HTTPS `openExternal`、`revealPath`、`setTitleBarTheme`）。
+- **前端 Studio v2 科学界面**（`frontend/src/apiStudio.ts`、`studio_v2.css`、`StudioApp.tsx`、`StudioWelcome.tsx`、`StudioStream.tsx`、`StudioArtifactCanvas.tsx`、`ExperimentCharts.tsx`、`ModelConfigModal.tsx`、`App.tsx`、`tests/StudioV2.test.tsx`）：
+  - 零摩擦启动页 + 3 项可实时执行预置课题、实时 SSE 研究流与内联预注册审批卡片、4 个科研自然语言制品画布页签（`综述与假说` / `实验与代码` / `机理验证` / `论文与证明`）、零依赖 SVG 对比柱状图与统一 Git diff 视图，以及一键切换原专业审计台。
+
+| 命令 / 套件 | 结果 |
+|---|---|
+| 后端 `pytest tests/test_studio_engine.py tests/test_workbench_m8_m12_api.py` | **6 passed**（**0 failed**，5.67s）。 |
+| 桌面端 `cd desktop && npm test` | **10 passed**（**0 failed**，228ms）。 |
+| 前端全量 `cd frontend && npm test`（vitest run，含 `StudioV2.test.tsx` 与 WCAG AA 对比度） | **32 files / 206 tests passed**（**0 failed**，8.13s）。 |
+| 前端生产构建 `cd frontend && npm run build`（`tsc -b && vite build`） | 退出码 `0`（**0 errors**，25.34s）。 |
+
+
 
 
 

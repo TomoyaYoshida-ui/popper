@@ -30,6 +30,30 @@ class HttpRoutesService(HostService):
             return
         if self._handle_task_context('GET', route, parts, query):
             return
+        if len(parts) >= 4 and parts[:3] == ['api', 'v1', 'studio']:
+            trace_id = new_trace_id()
+            headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]
+            # Allow ?token= for EventSource SSE on localhost in addition to X-Popper-Token
+            if len(parts) == 6 and parts[3] == 'sessions' and parts[5] == 'stream':
+                q_token = (query.get('token') or [''])[0]
+                secrets_mod = self.dependencies.secrets
+                if not (self.authorized() or (q_token and secrets_mod.compare_digest(q_token, self.server.token))):
+                    return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Missing session token', trace_id=trace_id), extra_headers=headers)
+                return self._serve_studio_stream(parts[4])
+            if not self.authorized():
+                return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Missing session token', trace_id=trace_id), extra_headers=headers)
+            try:
+                if parts == ['api', 'v1', 'studio', 'config']:
+                    return self.send(200, api_success(self.server.studio_get_config(), trace_id=trace_id), extra_headers=headers)
+                if parts == ['api', 'v1', 'studio', 'sessions']:
+                    return self.send(200, api_success(self.server.studio_list_sessions(), trace_id=trace_id), extra_headers=headers)
+                if len(parts) == 5 and parts[3] == 'sessions':
+                    return self.send(200, api_success(self.server.studio_get_session(parts[4]), trace_id=trace_id), extra_headers=headers)
+                return self.send(404, api_failure(ErrorCode.NOT_FOUND, 'Unknown studio endpoint', trace_id=trace_id), extra_headers=headers)
+            except LookupError as error:
+                return self.send(404, api_failure(ErrorCode.NOT_FOUND, str(error), trace_id=trace_id), extra_headers=headers)
+            except (ProtocolError, ValueError, OSError) as error:
+                return self.send(400, api_failure(ErrorCode.INVALID_REQUEST, str(error), trace_id=trace_id), extra_headers=headers)
         if len(parts) == 4 and parts[:3] == ['api', 'v1', 'workbench'] and parts[3] in {
             'overview', 'm8-literature', 'm10-swarm', 'm11-mechanism', 'm12-paper'
         }:
@@ -369,6 +393,53 @@ class HttpRoutesService(HostService):
         finally:
             self.server.unsubscribe(q)
 
+    def _serve_studio_stream(self, session_id):
+        """SSE live stream for one Popper Desktop research session."""
+        canonical = self.dependencies.canonical
+        queue_mod = self.dependencies.queue
+        try:
+            session = self.server.studio_session_object(session_id)
+        except LookupError as error:
+            return self.send(404, {'error': str(error)})
+        replay, q = session.subscribe()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        terminal_types = {'session_completed', 'error'}
+        try:
+            last_seq = 0
+            for ev in replay:
+                last_seq = max(last_seq, ev.get('seq', 0))
+                frame = f"event: {ev['type']}\ndata: {canonical(ev)}\n\n".encode('utf-8')
+                self.wfile.write(frame)
+                self.wfile.flush()
+                if ev.get('type') in terminal_types:
+                    return
+            while True:
+                try:
+                    ev = q.get(timeout=15)
+                except queue_mod.Empty:
+                    self.wfile.write(b': ping\n\n')
+                    self.wfile.flush()
+                    continue
+                if ev is None:
+                    break
+                if ev.get('seq', 0) <= last_seq:
+                    continue
+                last_seq = ev.get('seq', last_seq)
+                frame = f"event: {ev['type']}\ndata: {canonical(ev)}\n\n".encode('utf-8')
+                self.wfile.write(frame)
+                self.wfile.flush()
+                if ev.get('type') in terminal_types:
+                    break
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            session.unsubscribe(q)
+
     def do_POST(self):
         ErrorCode = self.dependencies.ErrorCode
         ProjectFileConflict = self.dependencies.ProjectFileConflict
@@ -399,6 +470,34 @@ class HttpRoutesService(HostService):
             return
         if self._handle_task_context('POST', route, tool_parts, {}):
             return
+        if len(tool_parts) >= 4 and tool_parts[:3] == ['api', 'v1', 'studio']:
+            trace_id = new_trace_id()
+            headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]
+            if not self.authorized():
+                return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Missing session token', trace_id=trace_id), extra_headers=headers)
+            if not self.origin_ok():
+                return self.send(403, api_failure(ErrorCode.PERMISSION_DENIED, 'Cross-origin request rejected', trace_id=trace_id), extra_headers=headers)
+            try:
+                size = int(self.headers.get('Content-Length', '0'))
+                if size < 0 or size > 2 * 1024 * 1024:
+                    raise ProtocolError('Studio request body size invalid')
+                raw = self.rfile.read(size) if size > 0 else b'{}'
+                payload = json.loads(raw.decode('utf-8')) if raw.strip() else {}
+                if tool_parts == ['api', 'v1', 'studio', 'config']:
+                    return self.send(200, api_success(self.server.studio_set_config(payload), trace_id=trace_id), extra_headers=headers)
+                if tool_parts == ['api', 'v1', 'studio', 'config', 'test']:
+                    return self.send(200, api_success(self.server.studio_test_config(payload), trace_id=trace_id), extra_headers=headers)
+                if tool_parts == ['api', 'v1', 'studio', 'sessions']:
+                    return self.send(201, api_success(self.server.studio_create_session(payload), trace_id=trace_id), extra_headers=headers)
+                if len(tool_parts) == 6 and tool_parts[3] == 'sessions' and tool_parts[5] == 'approve':
+                    return self.send(200, api_success(self.server.studio_approve_session(tool_parts[4], payload), trace_id=trace_id), extra_headers=headers)
+                if len(tool_parts) == 6 and tool_parts[3] == 'sessions' and tool_parts[5] == 'message':
+                    return self.send(200, api_success(self.server.studio_post_message(tool_parts[4], payload), trace_id=trace_id), extra_headers=headers)
+                return self.send(404, api_failure(ErrorCode.NOT_FOUND, 'Unknown studio endpoint', trace_id=trace_id), extra_headers=headers)
+            except (ProtocolError, ValueError, KeyError, OSError) as error:
+                return self.send(400, api_failure(ErrorCode.INVALID_REQUEST, str(error), trace_id=trace_id), extra_headers=headers)
+            except LookupError as error:
+                return self.send(404, api_failure(ErrorCode.NOT_FOUND, str(error), trace_id=trace_id), extra_headers=headers)
         if route == '/api/v1/research/proof-bundle/verify':
             trace_id = new_trace_id()
             headers = [('X-Popper-API-Version', '1.0'), ('X-Trace-Id', trace_id)]

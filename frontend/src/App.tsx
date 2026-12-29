@@ -44,6 +44,7 @@ import { MaterializeDialog } from './components/MaterializeDialog'
 import { MetricBars, type BarPoint } from './components/charts'
 import { AgentChatPane, type SlashCommandId } from './components/AgentChatPane'
 import { WorkbenchShell } from './components/WorkbenchShell'
+import { StudioApp } from './components/StudioApp'
 import { CommandPalette, type CommandItem } from './components/CommandPalette'
 import { LiteratureGraphView } from './components/LiteratureGraphView'
 import { SwarmDebateView } from './components/SwarmDebateView'
@@ -227,7 +228,31 @@ function toolCallToInspectorItem(call: ChatState['tool_calls'][number]): Inspect
   }
 }
 
-export default function App() {
+export default function App({ initialMode = 'studio' }: { initialMode?: 'studio' | 'legacy' } = {}) {
+  const [viewMode, setViewMode] = useState<'studio' | 'legacy'>(initialMode)
+
+  if (viewMode === 'studio') {
+    return <StudioApp onOpenLegacyAudit={() => setViewMode('legacy')} />
+  }
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+      {initialMode === 'studio' && (
+        <div className="legacy-return-bar">
+          <span>专业审计台 · 底层 Study 与工具链视图</span>
+          <button type="button" className="mini" onClick={() => setViewMode('studio')}>
+            ← 返回 Popper Studio
+          </button>
+        </div>
+      )}
+      <div style={{ flex: 1, minHeight: 0 }}>
+        <LegacyAuditWorkbench />
+      </div>
+    </div>
+  )
+}
+
+function LegacyAuditWorkbench() {
   const [data, setData] = useState<PopperState | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)

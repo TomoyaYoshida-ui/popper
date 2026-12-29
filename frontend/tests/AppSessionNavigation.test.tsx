@@ -28,7 +28,7 @@ import App from '../src/App'
 beforeEach(() => { fake.root = 'A'; fake.sid = 's-A'; fake.version = 1; fake.failCreation = false; fake.patch = null; fake.delayedChat = null; fake.switch.mockClear(); fake.create.mockClear(); fake.select.mockClear() })
 describe('session switch coordination', () => {
   it('reconciles timed-out creation once and rejects older SSE after reconciliation', async () => {
-    render(<App />)
+    render(<App initialMode="legacy" />)
     await waitFor(() => expect(screen.getByTestId('context').textContent).toBe('A:s-A'))
     const stale = chat()
     fake.failCreation = true
@@ -39,7 +39,7 @@ describe('session switch coordination', () => {
     expect(screen.getByTestId('context').textContent).toBe('A:created')
   })
   it('creates once in the explicitly selected project even with repeated clicks', async () => {
-    render(<App />)
+    render(<App initialMode="legacy" />)
     await waitFor(() => expect(screen.getByTestId('context').textContent).toBe('A:s-A'))
     fireEvent.click(screen.getByText('New in B')); fireEvent.click(screen.getByText('New in B'))
     await waitFor(() => expect(screen.getByTestId('context').textContent).toBe('B:created'))
@@ -47,7 +47,7 @@ describe('session switch coordination', () => {
     expect(fake.create).toHaveBeenCalledWith('新研究会话', 'B')
   })
   it('rejects SSE snapshots from before same-project session selection', async () => {
-    render(<App />)
+    render(<App initialMode="legacy" />)
     await waitFor(() => expect(screen.getByTestId('context').textContent).toBe('A:s-A'))
     const stale = chat()
     fireEvent.click(screen.getByText('A second session'))
@@ -58,7 +58,7 @@ describe('session switch coordination', () => {
     expect(screen.getByTestId('context').textContent).toBe('A:s-A2')
   })
   it('discards an old HTTP response after leaving and returning to the same project', async () => {
-    render(<App />)
+    render(<App initialMode="legacy" />)
     await waitFor(() => expect(screen.getByTestId('context').textContent).toBe('A:s-A'))
     let finish!: (value: ChatState) => void
     const stale = { ...chat(), session_id: 'late-session' }

@@ -6,6 +6,7 @@ import { applyTheme, resolveInitialTheme } from './components/SettingsMenu'
 import './index.css'
 import './workbench.css'
 import './studio.css'
+import './studio_v2.css'
 
 applyTheme(resolveInitialTheme())
 
